@@ -57,6 +57,8 @@ _procs = {}
 _proc_lock = threading.Lock()
 _proc_started = {}
 _restarts = {}
+_control = {}
+_control_lock = threading.Lock()
 _project_logs = {}
 _project_meta = {}
 _log_lines = []
@@ -545,6 +547,15 @@ def _run_project(project):
         if time.time() < START_AFTER_EPOCH:
             _stop.wait(min(15, max(1, min(START_AFTER_EPOCH, STOP_AT) - time.time())))
             continue
+        with _control_lock:
+            ctrl = _control.get(pid, "running")
+        if ctrl == "stopped":
+            _project_meta.setdefault(pid, {})["status"] = "stopped"
+            _stop.wait(3)
+            continue
+        if ctrl == "restart":
+            with _control_lock:
+                _control[pid] = "running"
         try:
             _project_meta.setdefault(pid, {})["status"] = "starting"
             proc = subprocess.Popen(
@@ -567,6 +578,18 @@ def _run_project(project):
             if _stop.is_set() or time.time() >= STOP_AT:
                 _project_meta.setdefault(pid, {})["status"] = "stopped"
                 break
+            with _control_lock:
+                ctrl = _control.get(pid, "running")
+            if ctrl in ("stopped", "kill"):
+                _project_meta.setdefault(pid, {})["status"] = "stopped"
+                _say("[zex] project {} stopped by command".format(pid))
+                _stop.wait(2)
+                continue
+            if ctrl == "restart":
+                with _control_lock:
+                    _control[pid] = "running"
+                _say("[zex] project {} restarting by command".format(pid))
+                continue
             _project_meta.setdefault(pid, {})["status"] = "restarting"
             _say("[zex] project {} exited code={}; restarting in 10s".format(pid, code))
         except Exception as exc:
@@ -575,6 +598,38 @@ def _run_project(project):
             _say("[zex] project {} start failed: {}".format(pid, exc))
             traceback.print_exc()
         _stop.wait(10)
+
+
+def _command_loop():
+    if not PANEL_URL or not WORKER_TOKEN:
+        return
+    url = PANEL_URL.rstrip("/") + "/api/worker/commands?slot=" + str(SLOT).lower()
+    last_error = ""
+    while not _stop.is_set():
+        try:
+            req = urllib.request.Request(url, headers={"X-ZEX-Worker-Token": WORKER_TOKEN})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+            for item in payload.get("commands") or []:
+                pid = str(item.get("id") or "").strip()
+                action = str(item.get("action") or "").strip().lower()
+                if not pid or action not in ("start", "stop", "restart", "kill"):
+                    continue
+                with _control_lock:
+                    _control[pid] = "running" if action == "start" else ("stopped" if action in ("stop", "kill") else "restart")
+                if action in ("stop", "kill", "restart"):
+                    with _proc_lock:
+                        proc_pid = _procs.get(pid)
+                    if proc_pid:
+                        _kill_tree(proc_pid)
+                _say("[zex] command {} {}".format(action, pid))
+            last_error = ""
+        except Exception as exc:
+            msg = str(exc)
+            if msg != last_error:
+                last_error = msg
+                _say("[zex] command poll failed: {}".format(msg))
+        _stop.wait(5)
 
 
 def _pump_output(pid, proc):
@@ -611,6 +666,8 @@ def _start_projects(projects):
         if (project.get("kind") or "") == "website":
             _project_meta.setdefault(pid, {})["status"] = "static"
             continue
+        with _control_lock:
+            _control[pid] = "running"
         threading.Thread(target=_run_project, args=(project,), daemon=True).start()
 
 
@@ -726,6 +783,7 @@ def main():
 
     threading.Thread(target=_serve, daemon=True).start()
     threading.Thread(target=_report_loop, daemon=True).start()
+    threading.Thread(target=_command_loop, daemon=True).start()
     _start_projects(projects)
     threading.Thread(target=_run_optional_workload, daemon=True).start()
 

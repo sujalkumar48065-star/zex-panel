@@ -99,6 +99,7 @@ let state = {
   settings: { name: 'ZEX PERSONAL PANEL', slug: 'zex' },
   webhooks: [],
   worker: {},
+  workerCommands: { a: [], b: [] },
   workerToken: null,
 };
 try { state = Object.assign(state, JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'))); } catch (e) {}
@@ -117,6 +118,8 @@ function normalizeState() {
   state.settings = Object.assign({ name: 'ZEX PERSONAL PANEL', slug: 'zex' }, state.settings || {});
   state.webhooks = Array.isArray(state.webhooks) ? state.webhooks : [];
   state.worker = state.worker && typeof state.worker === 'object' ? state.worker : {};
+  state.workerCommands = state.workerCommands && typeof state.workerCommands === 'object' ? state.workerCommands : {};
+  for (const slot of SLOTS) state.workerCommands[slot] = Array.isArray(state.workerCommands[slot]) ? state.workerCommands[slot].slice(-100) : [];
   if (!state.workerToken) state.workerToken = crypto.randomBytes(24).toString('hex');
 }
 normalizeState();
@@ -1604,7 +1607,34 @@ const server = http.createServer(async (req, res) => {
       log('WORKER report slot=' + slot.toUpperCase() + ' projects=' + stored.projects.length + ' cpu=' + (stored.system && stored.system.cpuPercent != null ? stored.system.cpuPercent : '?') + '%');
       return json(res, 200, { ok: true, slot, receivedAt: stored.receivedAt });
     }
+    if (p === '/api/worker/commands' && req.method === 'GET') {
+      const supplied = String(req.headers['x-zex-worker-token'] || '');
+      const expected = String(state.workerToken || '');
+      const a = Buffer.from(supplied);
+      const b = Buffer.from(expected);
+      if (!expected || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return json(res, 401, { ok: false, error: 'invalid worker token' });
+      }
+      const slot = String(url.searchParams.get('slot') || '').toLowerCase() === 'b' ? 'b' : 'a';
+      const commands = (state.workerCommands[slot] || []).splice(0);
+      if (commands.length) saveState();
+      return json(res, 200, { ok: true, slot, commands });
+    }
     if (!auth(req)) return json(res, 401, { ok: false, error: 'unauthorized' });
+    if (p === '/api/worker/command' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '').trim();
+      const action = String(b.action || '').trim().toLowerCase();
+      if (!id) return json(res, 400, { ok: false, error: 'id required' });
+      if (!['start', 'stop', 'restart', 'kill'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
+      const slot = ['a', 'b'].includes(String(b.slot || '').toLowerCase()) ? String(b.slot).toLowerCase() : (state.active || 'a');
+      state.workerCommands[slot] = state.workerCommands[slot] || [];
+      state.workerCommands[slot].push({ id, action, at: Date.now() });
+      if (state.workerCommands[slot].length > 100) state.workerCommands[slot] = state.workerCommands[slot].slice(-100);
+      saveState();
+      log('WORKER command slot=' + slot.toUpperCase() + ' id=' + id + ' action=' + action);
+      return json(res, 200, { ok: true, slot, id, action });
+    }
 
     if (p === '/api/status') {
       return json(res, 200, publicStatus());

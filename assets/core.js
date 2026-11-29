@@ -13,23 +13,23 @@ let apiVisible=[false,false,false];
 let liveProjects=[];
 const KIND_LABELS={website:'Website',discord_bot:'Discord bot',telegram_bot:'Telegram bot',api:'API / backend',worker:'Worker'};
 const KIND_META={
-  website:{icon:'◇',title:'Website',short:'HTML · CSS · JavaScript',desc:'Files upload karo, turant public link mil jayega.'},
-  telegram_bot:{icon:'➤',title:'Telegram Bot',short:'Python / Node.js · BotFather token',desc:'Telegram bot Kaggle session me 24x7 chalao, live logs aur auto-restart ke saath.'},
-  discord_bot:{icon:'◉',title:'Discord Bot',short:'discord.js / discord.py',desc:'Discord bot ko Kaggle session me live host karo, token aur auto-start ke saath.'},
-  api:{icon:'⌘',title:'API / Backend',short:'Python / Node.js server',desc:'Backend process Kaggle session me chalao, env vars aur live console ke saath.'},
-  worker:{icon:'▧',title:'Worker',short:'Background process',desc:'Koi bhi long-running script Kaggle me, logs aur crash recovery ke saath.'}
+  website:{icon:'◇',title:'Website',short:'HTML · CSS · JavaScript',desc:'Upload files and get a public link instantly.'},
+  telegram_bot:{icon:'➤',title:'Telegram Bot',short:'Python / Node.js · BotFather token',desc:'Run a Telegram bot 24x7 in the Kaggle session with live logs and auto-restart.'},
+  discord_bot:{icon:'◉',title:'Discord Bot',short:'discord.js / discord.py',desc:'Host a Discord bot live in the Kaggle session with tokens and auto-start.'},
+  api:{icon:'⌘',title:'API / Backend',short:'Python / Node.js server',desc:'Run a backend process in the Kaggle session with env vars and a live console.'},
+  worker:{icon:'▧',title:'Worker',short:'Background process',desc:'Run any long-running script in Kaggle with logs and crash recovery.'}
 };
 const KIND_ORDER=['website','telegram_bot','discord_bot','api','worker'];
 const KIND_HINTS={
   website:'HTML/CSS/JS website. Public link is created instantly on this panel.',
-  discord_bot:'Discord bot. Runs live in the active Kaggle session with auto-restart. Token Discord Developer Portal se milta hai.',
-  telegram_bot:'Telegram bot. Runs live in the active Kaggle session with auto-restart. Token Telegram ke @BotFather se milta hai.',
+  discord_bot:'Discord bot. Runs live in the active Kaggle session with auto-restart. Get the token from the Discord Developer Portal.',
+  telegram_bot:'Telegram bot. Runs live in the active Kaggle session with auto-restart. Get the token from @BotFather on Telegram.',
   api:'Python/Node backend. Runs live in the active Kaggle session as a process (public inbound port not exposed).',
   worker:'Background process. Runs live in the active Kaggle session with logs and auto-restart.'
 };
 const KIND_TOKEN_HELP={
-  discord_bot:'Discord Developer Portal → Applications → Bot → Reset Token → copy. Isko niche token box me paste karein. Code ise DISCORD_TOKEN / BOT_TOKEN me paayega.',
-  telegram_bot:'Telegram me @BotFather open karein → /newbot → naam aur username dein → jo lamba token mile, use niche paste karein. Code ise TELEGRAM_BOT_TOKEN / BOT_TOKEN me paayega.'
+  discord_bot:'Discord Developer Portal → Applications → Bot → Reset Token → copy. Paste it in the token box below. Your code receives it as DISCORD_TOKEN / BOT_TOKEN.',
+  telegram_bot:'Open @BotFather on Telegram → /newbot → choose a name and username → paste the token below. Your code receives it as TELEGRAM_BOT_TOKEN / BOT_TOKEN.'
 };
 const RUNTIME_STATUS_LABEL={running:'Running',starting:'Starting',installing:'Installing',restarting:'Restarting',stopped:'Stopped',static:'Static site',error:'Error'};
 const endpoints=[
@@ -63,7 +63,7 @@ function kindMeta(kind){return KIND_META[kind]||KIND_META.worker}
 function fmtPct(n){return (n==null||Number.isNaN(Number(n)))?'—':(Math.round(Number(n)*10)/10)+'%'}
 function fmtDuration(ms){const s=Math.max(0,Math.floor(Number(ms||0)/1000));const d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60);return d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m':s+'s'}
 function slugify(value){return String(value||'').toLowerCase().trim().replace(/[^a-z0-9._-]+/g,'-').replace(/^[-._]+|[-._]+$/g,'').slice(0,56)}
-function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KB';return (n/1024/1024).toFixed(1)+' MB'}
+function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';if(n<1024*1024)return (n/1024).toFixed(1)+' KB';if(n<1024*1024*1024)return (n/1024/1024).toFixed(1)+' MB';return (n/1024/1024/1024).toFixed(2)+' GB'}
 function fmtWhen(ts){if(!ts)return '—';try{return new Date(ts).toLocaleString()}catch(e){return '—'}}
 function contentSize(v){if(v&&typeof v==='object'&&typeof v.__zex_b64==='string')return Math.floor(v.__zex_b64.length*3/4);try{return new TextEncoder().encode(String(v==null?'':v)).length}catch(e){return String(v==null?'':v).length}}
 function detectStartCommandFromFiles(kind,files){
