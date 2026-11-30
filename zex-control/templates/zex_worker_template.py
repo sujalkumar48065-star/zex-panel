@@ -806,7 +806,10 @@ def _command_loop():
             for item in payload.get("commands") or []:
                 pid = str(item.get("id") or "").strip()
                 action = str(item.get("action") or "").strip().lower()
-                if not pid or action not in ("start", "stop", "restart", "kill", "sync", "shutdown"):
+                if not pid or action not in ("start", "stop", "restart", "kill", "sync", "shutdown", "go"):
+                    continue
+                if action == "go":
+                    _activate()
                     continue
                 if action == "shutdown":
                     _say("[zex] shutdown requested by panel")
@@ -860,6 +863,16 @@ def _pump_output(pid, proc):
             proc.stdout.close()
         except Exception:
             pass
+
+
+def _activate():
+    global ROLE, START_AFTER_EPOCH
+    if ROLE == "active":
+        return
+    ROLE = "active"
+    START_AFTER_EPOCH = 0
+    _say("[zex] standby activated; starting projects")
+    _start_projects(list(_project_cache.values()))
 
 
 def _start_projects(projects):
@@ -1009,6 +1022,8 @@ def main():
     last_log = 0.0
     warned = False
     while not _stop.is_set() and time.time() < STOP_AT:
+        if ROLE == "standby" and time.time() >= START_AFTER_EPOCH > 0:
+            _activate()
         elapsed = _elapsed()
         status = _write_status("running")
         if elapsed - last_log >= 60:

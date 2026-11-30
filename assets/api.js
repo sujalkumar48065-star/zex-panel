@@ -27,7 +27,7 @@ function refreshSidebar(s){
   const count=(s&&s.projects&&s.projects.count)!=null?s.projects.count:liveProjects.length;
   const nc=document.getElementById('navProjectCount');if(nc)nc.textContent=String(count);
   const st=document.getElementById('platformStatusText');const badge=document.getElementById('platformStatusBadge');
-  if(s&&st){const active=(s.active||'—').toUpperCase();const sess=s.sessions||{};const a=(sess.a&&sess.a.status)||'—';const b=(sess.b&&sess.b.status)||'—';st.textContent='Session '+active+' · A '+a+' · B '+b;if(badge){badge.textContent='Live';badge.style.color='var(--green)'}}
+  if(s&&st){const active=(s.active||'—').toUpperCase();const sess=s.sessions||{};const lbl=x=>x&&x.role==='standby'&&x.worker&&!x.worker.stale?'READY':((x&&x.status)||'—');st.textContent='Session '+active+' · A '+lbl(sess.a)+' · B '+lbl(sess.b);if(badge){badge.textContent='Live';badge.style.color='var(--green)'}}
   else if(st&&!s){st.textContent='Backend check pending…'}
 }
 function applySettings(settings){
@@ -85,7 +85,7 @@ function renderMonitoringTable(){
   el.innerHTML=`<div class="table-wrap"><table class="table"><thead><tr><th>Project</th><th>Type</th><th>Status</th><th>CPU</th><th>RAM</th><th>Storage</th><th>Uptime</th><th>Restarts</th><th>Action</th></tr></thead><tbody>${liveProjects.map(p=>{const m=metricsMap[p.id]||{};const live=p.kind!=='website';const st=p.kind==='website'?'static':(m.status||'stopped');const rr={status:st};return `<tr><td><b>${zpEsc(p.name||p.id)}</b><div class="key-note" style="margin:2px 0 0">${zpEsc(p.id)}</div></td><td>${zpEsc(kindLabel(p.kind))}</td><td>${runtimeBadge(rr)}</td><td>${live?fmtPct(m.cpuPercent):'—'}</td><td>${live&&m.memoryMb!=null?m.memoryMb+' MB':'—'}</td><td>${fmtBytes(m.storageBytes!=null?m.storageBytes:projectStorageBytes(p))}</td><td>${m.uptimeMs?rtUptime(m.uptimeMs):'—'}</td><td>${m.restarts||0}</td><td><div class="runtime-actions">${btn('Manage','manage-'+liveProjects.indexOf(p),'btn ghost')}${live?btn('Logs','rt-live-logs:'+p.id,'btn ghost'):''}</div></td></tr>`}).join('')}</tbody></table></div>`;
 }
 function kgSet(id,v){const e=document.getElementById(id);if(e)e.textContent=v}
-function kgPill(id,status){const e=document.getElementById(id);if(!e)return;const st=String(status||'').toLowerCase();e.className='runtime-pill '+(st==='running'?'ok':st==='error'?'err':(st==='queued'||st==='pending'||st==='starting'||st==='restarting'||st==='installing')?'warn':'muted');e.textContent=status||'—'}
+function kgPill(id,status){const e=document.getElementById(id);if(!e)return;const st=String(status||'').toLowerCase();e.className='runtime-pill '+(st==='running'||st==='ready'?'ok':st==='error'?'err':(st==='queued'||st==='pending'||st==='starting'||st==='restarting'||st==='installing')?'warn':'muted');e.textContent=status||'—'}
 function renderKaggleSessions(){
   const s=panelStatus||{};const w=s.worker||(lastMetrics&&lastMetrics.worker)||{};const sessions=s.sessions||{};const active=String(s.active||'a').toLowerCase();const act=sessions[active]||{};const sa=sessions.a||{},sb=sessions.b||{};const wa=w.active||null;
   kgSet('kgAt','LIVE · '+new Date().toLocaleTimeString());kgSet('kgActive',active.toUpperCase());
@@ -94,7 +94,7 @@ function renderKaggleSessions(){
   kgSet('kgActiveRemaining',act.remainingMs!=null?fmtDuration(act.remainingMs):'—');
   const wp=wa&&wa.projects?wa.projects:[];kgSet('kgActiveProjects',wa?wp.filter(p=>p.status==='running').length+' / '+wp.length+' running':'—');
   kgSet('kgActiveHeartbeat',wa?(wa.stale?'STALE':'live '+rtTime(wa.receivedAt)+' ago'):'waiting');
-  kgPill('kgAStatus',sa.status||'—');kgPill('kgBStatus',sb.status||'—');
+  kgPill('kgAStatus',(sa.role==='standby'&&sa.worker&&!sa.worker.stale)?'READY':(sa.status||'—'));kgPill('kgBStatus',(sb.role==='standby'&&sb.worker&&!sb.worker.stale)?'READY':(sb.status||'—'));
   kgSet('kgA',(sa.role||'role')+' · '+(sa.startedAt?rtTime(sa.startedAt)+' ago':'not started')+' · v'+(sa.version||'—'));
   kgSet('kgB',(sb.role||'role')+' · '+(sb.startedAt?rtTime(sb.startedAt)+' ago':'not started')+' · v'+(sb.version||'—'));
   kgSet('kgARemaining',sa.remainingMs!=null?fmtDuration(sa.remainingMs)+' left':'—');

@@ -30,6 +30,7 @@ const LOG_PATH = path.join(ROOT, 'logs', 'control.log');
 
 const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 const K = cfg.kaggle;
+const HANDOVER_LEAD_MS = Number(K.handoverLeadMs || 10 * 60 * 1000);
 
 function readSecret(name, envName) {
   if (envName && process.env[envName]) return String(process.env[envName]).trim();
@@ -552,26 +553,83 @@ function requestStandbyShutdown(slot) {
   log('STAND-BY shutdown requested for session ' + slot.toUpperCase());
   return true;
 }
-function requestRotation(reason, targetSlot) {
+function requestRotation(reason, targetSlot, options) {
   const cur = state.active || 'a';
   const target = targetSlot === 'a' || targetSlot === 'b' ? targetSlot : (cur === 'a' ? 'b' : 'a');
   if (target === cur) return { ok: false, error: 'target session is already active' };
   if (state.rotation && state.rotation.slot === target) {
     return { ok: true, scheduled: true, target, note: 'Rotation already queued.' };
   }
-  state.rotation = { from: cur, slot: target, reason: reason || 'rotation', requestedAt: Date.now() };
+  const manual = !!(options && options.manual);
+  const stopAt = manual ? Date.now() + 30000 : (slotStop(cur) || Date.now() + 60000);
+  state.rotation = {
+    from: cur, slot: target, reason: reason || 'rotation', requestedAt: Date.now(),
+    phase: 'preparing', stopAt, manual, manualStopSet: manual,
+  };
   state.forceRotate = false;
   state.handover = null;
   state.pendingHandover = null;
-  queueWorkerAction(cur, '__worker__', 'shutdown', false);
-  state.sessions[cur].shutdownRequestedAt = Date.now();
   saveState();
-  log('ROTATION queued ' + cur + ' -> ' + target + ' (' + (reason || 'rotation') + ')');
+  log('ROTATION warm prepare ' + cur + ' -> ' + target + ' (' + (reason || 'rotation') + ')');
   scheduleFastTick();
   return {
-    ok: true, scheduled: true, target,
-    note: 'Current session is stopping. The next session starts only after it fully stops; no overlap.',
+    ok: true, scheduled: true, target, warm: true, stopAt,
+    note: 'Next session is warming up while the current session keeps running. Projects move after a verified stop.',
   };
+}
+
+async function prepareHandoverTarget(rot) {
+  if (state.syncing) return false;
+  const target = rot.slot;
+  const s = state.sessions[target];
+  const w = workerStatus(target);
+  if (w && !w.stale) {
+    rot.phase = 'waiting';
+    rot.readyAt = Date.now();
+    saveState();
+    return true;
+  }
+  if (kernelStatusRunning(s.status) && (!w || w.stale)) {
+    requestStandbyShutdown(target);
+    return false;
+  }
+  const now = Date.now();
+  if (rot.lastAttempt && now - rot.lastAttempt < 60000) return false;
+  rot.lastAttempt = now;
+  state.syncing = true;
+  state.syncReason = 'prepare-handover';
+  saveState();
+  try {
+    const curStop = rot.stopAt || slotStop(rot.from) || now + 60000;
+    const fallbackStart = Math.floor((curStop + 20000) / 1000);
+    const stop = Math.floor((now + K.sessionMaxMs - 30000) / 1000);
+    renderKernel(target, 'standby', fallbackStart, stop, bundleBase64());
+    const r = await kagglePush(target);
+    if (r.ok) {
+      s.startedAt = now;
+      s.stopAt = stop * 1000;
+      s.role = 'standby';
+      s.shutdownRequestedAt = 0;
+      rot.phase = 'waiting';
+      rot.readyAt = Date.now();
+      rot.fallbackAt = fallbackStart * 1000;
+      rot.targetStopAt = stop * 1000;
+      rot.error = null;
+      log('HANDOVER warm ready ' + target.toUpperCase() + ' fallback=' + new Date(rot.fallbackAt).toISOString());
+      notify('info', 'Session ' + target.toUpperCase() + ' is warming up', 'Takes over after ' + String(rot.from).toUpperCase() + ' stops. No duplicate execution.', 'handover-warm-' + target);
+    } else {
+      rot.phase = 'preparing';
+      rot.error = String(s.failure || 'push failed');
+      rot.lastAttempt = Date.now();
+      log('HANDOVER warm push failed ' + target + ' :: ' + rot.error.slice(0, 180));
+    }
+    saveState();
+    return r.ok;
+  } finally {
+    state.syncing = false;
+    state.syncReason = '';
+    saveState();
+  }
 }
 
 async function startSession(slot, startAfterMs, reason) {
@@ -846,45 +904,87 @@ async function tick(force) {
 
     for (const slot of SLOTS) {
       if (slot === cur) continue;
+      if (state.rotation && state.rotation.slot === slot) continue;
       const standby = state.sessions[slot];
       const w = workerStatus(slot);
       if (kernelStatusRunning(standby.status) || (w && !w.stale)) requestStandbyShutdown(slot);
     }
 
     if (state.rotation) {
-      const from = state.rotation.from || other;
-      const target = state.rotation.slot || other;
-      const targetSession = state.sessions[target];
-      const targetWorker = workerStatus(target);
-      const targetTerminal = ['COMPLETE', 'CANCELED', 'ERROR'].includes(String(targetSession.status || '').toUpperCase());
-      const targetRunning = kernelStatusRunning(targetSession.status) || (!targetTerminal && !!(targetWorker && !targetWorker.stale));
-      if (targetRunning) {
-        if (requestStandbyShutdown(target)) log('ROTATION waiting for target ' + target.toUpperCase() + ' to stop');
+      const rot = state.rotation;
+      const from = rot.from || other;
+      const target = rot.slot || other;
+      if (rot.phase === 'preparing') {
+        if (!state.syncing && now - Number(rot.lastAttempt || 0) > 45000) await prepareHandoverTarget(rot);
+        saveState();
         scheduleFastTick();
         return;
       }
-      const fromSession = state.sessions[from];
-      const fromWorker = workerStatus(from);
-      const fromTerminal = ['COMPLETE', 'CANCELED', 'ERROR'].includes(String(fromSession.status || '').toUpperCase());
-      const fromRunning = kernelStatusRunning(fromSession.status) || (!fromTerminal && !!(fromWorker && !fromWorker.stale));
-      if (fromRunning) {
-        if (now - Number(fromSession.shutdownRequestedAt || 0) > 120000) {
-          fromSession.shutdownRequestedAt = now;
-          queueWorkerAction(from, '__worker__', 'shutdown', false);
+      if (rot.phase === 'waiting') {
+        if (rot.manual && !rot.manualStopSet) {
+          rot.stopAt = now + 30000;
+          rot.manualStopSet = true;
           saveState();
-          log('ROTATION waiting for session ' + from.toUpperCase() + ' to stop');
         }
+        const handoverAt = Number(rot.stopAt || slotStop(from) || now);
+        if (now >= handoverAt - 5000 && !rot.shutdownQueuedAt) {
+          rot.shutdownQueuedAt = now;
+          if (rot.manual) {
+            queueWorkerAction(from, '__worker__', 'shutdown', false);
+            state.sessions[from].shutdownRequestedAt = now;
+          }
+          saveState();
+        }
+        if (now < handoverAt + 10000) {
+          scheduleFastTick();
+          return;
+        }
+        rot.phase = 'go';
+        saveState();
         scheduleFastTick();
         return;
       }
-      log('TICK rotation starting ' + target.toUpperCase() + ' after ' + from.toUpperCase() + ' stopped');
-      state.rotation = null;
-      const r = await startSession(target, 60000, 'rotation');
-      if (!r.ok) {
-        state.lastFailedRotate = Date.now();
-        await renderFallback('kaggle rotation failed');
+      if (rot.phase === 'go') {
+        const targetSession = state.sessions[target];
+        const targetWorker = workerStatus(target);
+        const targetReady = kernelStatusRunning(targetSession.status) || !!(targetWorker && !targetWorker.stale);
+        if (!targetReady) {
+          state.rotation = null;
+          saveState();
+          log('TICK handover target missing; starting ' + target.toUpperCase() + ' now');
+          const rr = await startSession(target, 10000, 'handover-recovery');
+          if (!rr.ok) {
+            state.lastFailedRotate = Date.now();
+            await renderFallback('kaggle handover target missing');
+          }
+          saveState();
+          return;
+        }
+        queueWorkerAction(target, '__worker__', 'go', false);
+        const switchedAt = Date.now();
+        state.sessions[from].role = 'standby';
+        state.sessions[from].shutdownRequestedAt = state.sessions[from].shutdownRequestedAt || switchedAt;
+        targetSession.role = 'active';
+        targetSession.shutdownRequestedAt = 0;
+        state.active = target;
+        state.rotation = null;
+        state.handover = null;
+        state.pendingHandover = null;
+        state.pendingStart = null;
+        state.deployPending = false;
+        state.lastSync = switchedAt;
+        state.lastBackup = switchedAt;
+        state.history.push({ at: switchedAt, reason: 'warm-handover', active: target });
+        if (state.history.length > 40) state.history.shift();
+        log('HANDOVER active ' + target.toUpperCase() + ' after ' + String(from).toUpperCase());
+        notify('success', 'Session ' + target.toUpperCase() + ' is active', 'Projects started after ' + String(from).toUpperCase() + ' stopped.', 'handover-active-' + target);
+        saveState();
+        return;
       }
+      rot.phase = 'preparing';
+      state.rotation = rot;
       saveState();
+      scheduleFastTick();
       return;
     }
 
@@ -895,12 +995,22 @@ async function tick(force) {
       return;
     }
     const stopAt = s.stopAt || (s.startedAt + K.sessionMaxMs);
+    if (stopAt > now && stopAt - now <= HANDOVER_LEAD_MS) {
+      const rr = requestRotation('scheduled-warm-handover', other);
+      if (rr.ok) {
+        scheduleFastTick();
+        saveState();
+        return;
+      }
+    }
     const expired = now >= stopAt + 120000;
     const unhealthy = ['ERROR', 'CANCELED', 'COMPLETE'].includes(s.status) && now > (s.startedAt || 0) + 120000;
     if (expired || unhealthy) {
       if (now - (state.lastFailedRotate || 0) < K.minPushGapMs) return;
       log('TICK active session ' + (expired ? 'expired' : 'unhealthy: ' + s.status) + '; stopping before next start');
-      requestRotation(expired ? 'expired' : 'rotate-after-failure', other);
+      const rr = requestRotation(expired ? 'expired' : 'rotate-after-failure', other);
+      if (rr.ok && state.rotation) state.rotation.stopAt = now;
+      saveState();
       scheduleFastTick();
       return;
     }
@@ -1907,7 +2017,7 @@ const server = http.createServer(async (req, res) => {
       const id = String(b.id || '').trim();
       const action = String(b.action || '').trim().toLowerCase();
       if (!id) return json(res, 400, { ok: false, error: 'id required' });
-      if (!['start', 'stop', 'restart', 'kill', 'sync', 'shutdown'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
+      if (!['start', 'stop', 'restart', 'kill', 'sync', 'shutdown', 'go'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
       const slot = ['a', 'b'].includes(String(b.slot || '').toLowerCase()) ? String(b.slot).toLowerCase() : (state.active || 'a');
       if (id !== '__worker__' && id !== '__bundle__') {
         const reg = loadProjects();
@@ -2221,14 +2331,14 @@ const server = http.createServer(async (req, res) => {
       const slot = b.slot === 'b' ? 'b' : 'a';
       const cur = state.active || 'a';
       if (slot !== cur) {
-        const r = requestRotation('manual-start', slot);
+        const r = requestRotation('manual-start', slot, { manual: true });
         return json(res, 202, Object.assign({ slot }, r));
       }
       const r = await startSession(slot, 60000, 'manual-restart');
       return json(res, 202, Object.assign({ slot }, r));
     }
     if (p === '/api/session/rotate' && req.method === 'POST') {
-      const r = requestRotation('manual-rotate');
+      const r = requestRotation('manual-rotate', null, { manual: true });
       return json(res, 202, r);
     }
     if (p === '/api/session/refresh' && req.method === 'POST') {
