@@ -6,7 +6,7 @@
   "kaggle": {
     "username": "hostinghbi83838",
     "kernelA": "hostinghbi83838/zex-cloud-session-a",
-    "kernelB": "hostinghbi83838/zex-cloud-session-b2",
+    "kernelB": "hostinghbi83838/zex-cloud-session-b3",
     "rotateAfterMs": 39600000,
     "sessionMaxMs": 43200000,
     "pollMs": 300000,
