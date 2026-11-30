@@ -4,7 +4,7 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f4f8ff">
 <meta name="description" content="ZEX Cloud — simple hosting panel for websites, Telegram bots, Discord bots, APIs and workers.">
 <title>Dashboard · ZEX Cloud</title>
-<link rel="stylesheet" href="assets/app.css?v=20261130a"><link rel="stylesheet" href="assets/light.css?v=20261130a">
+<link rel="stylesheet" href="assets/app.css?v=20261130b"><link rel="stylesheet" href="assets/light.css?v=20261130b"><link rel="stylesheet" href="assets/polish.css?v=20261130b">
 </head>
 <body data-initial-page="overview">
 <div class="app">
@@ -16,7 +16,7 @@
     <button data-page="projects"><span class="ico">▦</span>Projects <span class="count" id="navProjectCount">0</span></button>
     <button data-page="deployments"><span class="ico">↗</span>Deployments</button>
   </nav>
-  <div class="nav-label">Infrastructure</div>
+  <div class="nav-label">Operations</div>
   <nav class="nav">
     <button data-page="runtime"><span class="ico">✦</span>Infrastructure</button>
     <button data-page="monitoring"><span class="ico">⌁</span>Monitoring</button>
@@ -25,32 +25,29 @@
   <div class="nav-label">Developer</div>
   <nav class="nav">
     <button data-page="api"><span class="ico">⌘</span>API center</button>
+    <button data-page="webhooks"><span class="ico">⇄</span>Webhooks</button>
+  </nav>
+  <div class="nav-label">Resources</div>
+  <nav class="nav nav-more">
+    <button data-page="files"><span class="ico">▱</span>File manager</button>
+    <button data-page="backups"><span class="ico">◴</span>Backups</button>
+    <button data-page="templates"><span class="ico">▧</span>Templates</button>
   </nav>
   <div class="nav-label">Account</div>
   <nav class="nav">
     <button data-page="settings"><span class="ico">⚙</span>Settings</button>
-  </nav>
-  <div class="nav-label">More</div>
-  <nav class="nav nav-more">
-    <button data-page="domains"><span class="ico">◎</span>Domains</button>
-    <button data-page="databases"><span class="ico">▤</span>Databases</button>
-    <button data-page="files"><span class="ico">▱</span>File manager</button>
-    <button data-page="backups"><span class="ico">◴</span>Backups</button>
-    <button data-page="templates"><span class="ico">▧</span>Templates</button>
-    <button data-page="webhooks"><span class="ico">⇄</span>Webhooks</button>
     <button data-page="security"><span class="ico">⬡</span>Security</button>
-    <a class="nav-link" href="admin.html"><span class="ico">♜</span>Admin panel</a>
   </nav>
   <div class="side-bottom">
     <div class="node-card"><div class="node-top"><span class="pulse"></span> Platform status <span id="platformStatusBadge" style="margin-left:auto;color:var(--green);font-size:10px">Checking</span></div><p id="platformStatusText">Checking backend…</p></div>
-    <div class="profile"><div class="avatar">Z</div><div><b style="font-size:12px">Zex</b><small>Administrator</small></div><button id="logoutBtn" title="Lock / logout">⏻</button></div>
+    <div class="profile"><div class="avatar">Z</div><div><b style="font-size:12px">Zex</b><small>Owner</small></div><button id="logoutBtn" title="Lock / logout">⏻</button></div>
   </div>
 </aside>
 <main class="main">
   <header class="topbar">
     <button class="top-icon mobile-menu" id="menuBtn">☰</button>
     <div class="crumb">Workspace <span style="color:var(--dim)">/</span> <b id="crumb">Overview</b></div>
-    <div class="search"><span>⌕</span><input id="globalSearch" placeholder="Search projects, logs, APIs…"><kbd>⌘ K</kbd></div>
+    <div class="search"><span>⌕</span><input id="globalSearch" placeholder="Search projects…"><kbd>⌘ K</kbd></div>
     <button class="top-icon" id="notifBtn" title="Notifications">♧</button>
     <button class="top-icon" id="helpBtn" title="Help">?</button>
   </header>
@@ -60,8 +57,8 @@
 </div>
 <div class="toast" id="toast"></div>
 <div class="modal-backdrop" id="modalBackdrop"><div class="modal" role="dialog" aria-modal="true"><h2 id="modalTitle">Create project</h2><p id="modalDesc">Configure a new project in your workspace.</p><div id="modalBody"></div><div class="modal-actions"><button class="btn ghost" id="modalCancel">Cancel</button><button class="btn primary" id="modalSave">Continue</button></div></div></div>
-<script src="assets/core.js?v=20261130a"></script>
-<script src="assets/views.js?v=20261130a"></script>
-<script src="assets/api.js?v=20261130a"></script>
-<script src="assets/app.js?v=20261130a"></script>
+<script src="assets/core.js?v=20261130b"></script>
+<script src="assets/views.js?v=20261130b"></script>
+<script src="assets/api.js?v=20261130b"></script>
+<script src="assets/app.js?v=20261130b"></script>
 </body></html>
