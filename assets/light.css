@@ -306,3 +306,10 @@ a{color:var(--blue)}
 .project-console{font-size:12px;line-height:1.9}
 .project-console>div{padding:1px 0}
 @media(max-width:760px){.info-row{flex-direction:column;gap:4px}.info-row b{text-align:left}.project-tab{font-size:11px;padding:7px 10px}}
+.btn:active,.project-tab:active,.top-icon:active{transform:translateY(1px) scale(.985)}
+.btn.pressed{transform:translateY(1px) scale(.985);filter:brightness(.97)}
+.btn.copied{color:#047857!important;border-color:#6ee7b7!important;background:#ecfdf5!important}
+.btn.is-loading{pointer-events:none;opacity:.72}
+.btn.is-loading::after{content:"";width:12px;height:12px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;display:inline-block;margin-left:8px;vertical-align:-2px;animation:zexspin .7s linear infinite}
+@keyframes zexspin{to{transform:rotate(360deg)}}
+.nav-more{max-height:46vh;overflow:auto;padding-right:2px}

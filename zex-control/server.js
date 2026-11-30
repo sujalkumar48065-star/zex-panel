@@ -1603,6 +1603,12 @@ const server = http.createServer(async (req, res) => {
       }
       const body = await readBody(req);
       const slot = String(body.slot || '').toLowerCase() === 'b' ? 'b' : 'a';
+      const existing = (state.worker || {})[slot];
+      const incoming = Array.isArray(body.projects) ? body.projects : [];
+      if (!incoming.length && existing && Array.isArray(existing.projects) && existing.projects.length && Date.now() - Number(existing.receivedAt || 0) < 150000) {
+        existing.receivedAt = Date.now();
+        return json(res, 200, { ok: true, slot, ignored: 'stale empty report', receivedAt: existing.receivedAt });
+      }
       const stored = ingestWorkerReport(body, slot);
       log('WORKER report slot=' + slot.toUpperCase() + ' projects=' + stored.projects.length + ' cpu=' + (stored.system && stored.system.cpuPercent != null ? stored.system.cpuPercent : '?') + '%');
       return json(res, 200, { ok: true, slot, receivedAt: stored.receivedAt });

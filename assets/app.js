@@ -3,11 +3,12 @@ function reloadCurrentPage(){
   if(loaders[current])loaders[current]();
 }
 async function copyMasterKey(){
-  try{if(!masterKeyValue){const d=await zexApi('/api/key');masterKeyValue=d.key||''}if(!masterKeyValue)throw new Error('No key available');await navigator.clipboard.writeText(masterKeyValue);toast('Master key copied')}catch(e){toast('Copy failed: '+e.message)}
+  try{if(!masterKeyValue){const d=await zexApi('/api/key');masterKeyValue=d.key||''}if(!masterKeyValue)throw new Error('No key available');await navigator.clipboard.writeText(masterKeyValue);document.querySelectorAll('[data-action="copy-key"]').forEach(b=>{const old=b.textContent;b.textContent='✓';b.classList.add('copied');setTimeout(()=>{b.textContent=old;b.classList.remove('copied')},1400)});toast('Master key copied')}catch(e){toast('Copy failed: '+e.message)}
 }
 document.addEventListener('click',async e=>{
   const nav=e.target.closest('[data-page]');if(nav){current=nav.dataset.page;render();return}
   const el=e.target.closest('[data-action]');if(!el)return;
+  el.classList.add('pressed');setTimeout(()=>el.classList.remove('pressed'),220);
   const act=el.dataset.action;
   if(act==='new-project'||act==='deploy'||act==='zex-new'){projectModal(null);return}
   if(act.startsWith('new-kind:')){projectModal({kind:act.slice(9)});return}
