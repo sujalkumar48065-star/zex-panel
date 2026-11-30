@@ -603,6 +603,8 @@ async function prepareHandoverTarget(rot) {
     const curStop = rot.stopAt || slotStop(rot.from) || now + 60000;
     const fallbackStart = Math.floor((curStop + 20000) / 1000);
     const stop = Math.floor((now + K.sessionMaxMs - 30000) / 1000);
+    state.workerCommands[target] = [];
+    s.shutdownRequestedAt = 0;
     renderKernel(target, 'standby', fallbackStart, stop, bundleBase64());
     const r = await kagglePush(target);
     if (r.ok) {
@@ -641,6 +643,8 @@ async function startSession(slot, startAfterMs, reason) {
     const now = Date.now();
     const start = Math.floor((now + (startAfterMs || 60000)) / 1000);
     const stop = start + Math.floor(K.sessionMaxMs / 1000);
+    state.workerCommands[slot] = [];
+    state.sessions[slot].shutdownRequestedAt = 0;
     renderKernel(slot, 'active', start, stop, bundleBase64());
     const r = await kagglePush(slot);
     const s = state.sessions[slot];
