@@ -1645,6 +1645,19 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/status') {
       return json(res, 200, publicStatus());
     }
+    if (p === '/api/session/activate' && req.method === 'POST') {
+      const b = await readBody(req);
+      const slot = b.slot === 'b' ? 'b' : 'a';
+      const other = slot === 'a' ? 'b' : 'a';
+      state.active = slot;
+      if (!state.sessions[slot]) state.sessions[slot] = {};
+      if (!state.sessions[other]) state.sessions[other] = {};
+      state.sessions[slot].role = 'active';
+      state.sessions[other].role = 'idle';
+      saveState();
+      log('ACTIVE session switched to ' + slot.toUpperCase());
+      return json(res, 200, { ok: true, active: slot });
+    }
     if (p === '/api/metrics' && req.method === 'GET') {
       return json(res, 200, metricsSnapshot());
     }
