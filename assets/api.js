@@ -118,7 +118,7 @@ function fillSessionStats(s){
   statById('statDeploys',String((s.history||[]).length));
   const sess=s.sessions||{};const active=s.active||'—';
   const running=sess[active]&&sess[active].status;
-  statById('statUptime',running?String(running):'IDLE');
+  statById('statUptime',running?(String(active).toUpperCase()+' · '+String(running).toUpperCase()):String(active).toUpperCase());
   statById('statUptimeFoot',sess[active]?('Session '+String(active).toUpperCase()+' · '+rtTime(sess[active].remainingMs)+' left'):'Kaggle runtime');
   statById('statRequests',Number(s.apiRequests||0).toLocaleString());
   statById('statAdminProjects',(s.projects&&s.projects.count)!=null?s.projects.count:liveProjects.length);
