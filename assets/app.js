@@ -90,5 +90,5 @@ window.addEventListener('unhandledrejection',function(e){try{toast('Unexpected: 
 window.addEventListener('error',function(e){if(e&&e.message&&/ResizeObserver|Script error/i.test(e.message))return;try{toast('JS error: '+e.message)}catch(x){}});
 (function(){
   if(!sessionStorage.getItem('zex_token')){location.replace('login.html');return}
-  render();startRuntimePoll();setTimeout(loadLiveRuntime,800);
+  render();reloadCurrentPage();startRuntimePoll();setTimeout(loadLiveRuntime,800);
 })();
