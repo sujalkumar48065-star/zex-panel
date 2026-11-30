@@ -18,6 +18,7 @@ panel so the dashboard shows real Kaggle values, not Render placeholders.
 import base64
 import datetime
 import gzip
+import hashlib
 import json
 import os
 import runpy
@@ -61,6 +62,10 @@ _control = {}
 _control_lock = threading.Lock()
 _project_logs = {}
 _project_meta = {}
+_project_cache = {}
+_project_sig = {}
+_project_threads = {}
+_desired_running = set()
 _log_lines = []
 _cpu_prev = {}
 _sys_cpu_prev = None
@@ -106,6 +111,26 @@ def _safe_join(base, rel):
     return os.path.join(base, *parts)
 
 
+def _project_signature(project):
+    h = hashlib.sha256()
+    cfg = {
+        "name": project.get("name") or "",
+        "kind": project.get("kind") or "",
+        "enabled": bool(project.get("enabled", True)),
+        "auto_start": project.get("auto_start", True) is not False,
+        "start_command": project.get("start_command") or "",
+        "requirements": project.get("requirements") or "",
+        "run_in_kaggle": project.get("run_in_kaggle") is not False,
+        "env": project.get("env") or {},
+    }
+    h.update(json.dumps(cfg, sort_keys=True, default=str).encode("utf-8"))
+    for rel in sorted((project.get("files") or {}).keys()):
+        h.update(str(rel).encode("utf-8"))
+        h.update(b"\0")
+        h.update(str((project.get("files") or {}).get(rel) or "").encode("utf-8"))
+    return h.hexdigest()
+
+
 def _prepare_projects(bundle):
     os.makedirs(PROJECTS_DIR, exist_ok=True)
     written = []
@@ -146,13 +171,177 @@ def _prepare_projects(bundle):
         except Exception:
             pass
         project["_code_bytes"] = code_bytes
+        _project_cache[pid] = project
+        _project_sig[pid] = _project_signature(project)
         _project_meta[pid] = {
             "id": pid, "name": cfg["name"], "kind": cfg["kind"], "enabled": cfg["enabled"],
+            "auto_start": project.get("auto_start", True) is not False,
             "start_command": cfg["start_command"], "run_in_kaggle": cfg["run_in_kaggle"],
             "code_bytes": code_bytes, "status": "pending", "error": None,
         }
     _say("[zex] prepared {} project file(s) for {}".format(len(written), len(bundle.get("projects", []))))
     return bundle.get("projects", [])
+
+
+def _write_project_files(project):
+    pid = str(project.get("id", "")).strip()
+    pdir = _safe_join(PROJECTS_DIR, pid)
+    os.makedirs(pdir, exist_ok=True)
+    code_bytes = 0
+    for rel, b64 in (project.get("files") or {}).items():
+        target = _safe_join(pdir, rel)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        raw = base64.b64decode(b64 or "")
+        with open(target, "wb") as fh:
+            fh.write(raw)
+        code_bytes += len(raw)
+    req = project.get("requirements") or ""
+    if req:
+        with open(os.path.join(pdir, "requirements.txt"), "w", encoding="utf-8") as fh:
+            fh.write(req)
+    cfg = {
+        "id": pid,
+        "name": project.get("name") or pid,
+        "kind": project.get("kind") or "worker",
+        "enabled": bool(project.get("enabled", True)),
+        "auto_start": project.get("auto_start", True) is not False,
+        "start_command": project.get("start_command") or "",
+        "public_url": project.get("public_url") or "",
+        "env": project.get("env") or {},
+        "requirements": req,
+        "run_in_kaggle": project.get("run_in_kaggle") is not False,
+    }
+    with open(os.path.join(pdir, ".zex-project.json"), "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+    try:
+        os.remove(os.path.join(pdir, ".zex-deps-ready"))
+    except Exception:
+        pass
+    project["_code_bytes"] = code_bytes
+    return pdir, code_bytes
+
+
+def _ensure_project_thread(pid, project):
+    thread = _project_threads.get(pid)
+    if thread and thread.is_alive():
+        return thread
+    thread = threading.Thread(target=_run_project, args=(project,), daemon=True)
+    _project_threads[pid] = thread
+    thread.start()
+    return thread
+
+
+def _stop_local_project(pid, remove=False):
+    _desired_running.discard(pid)
+    with _control_lock:
+        _control[pid] = "kill" if remove else "stopped"
+    with _proc_lock:
+        proc_pid = _procs.get(pid)
+    if proc_pid:
+        _kill_tree(proc_pid)
+    if remove:
+        _project_meta.pop(pid, None)
+        _project_cache.pop(pid, None)
+        _project_sig.pop(pid, None)
+        _project_threads.pop(pid, None)
+        try:
+            shutil.rmtree(_safe_join(PROJECTS_DIR, pid))
+        except Exception:
+            pass
+
+
+def _apply_bundle(bundle):
+    projects = bundle.get("projects") or []
+    incoming = set()
+    for project in projects:
+        pid = str(project.get("id", "")).strip()
+        if not pid:
+            continue
+        incoming.add(pid)
+        existed = pid in _project_sig
+        sig = _project_signature(project)
+        changed = _project_sig.get(pid) != sig
+        _project_cache[pid] = project
+        if changed:
+            _, code_bytes = _write_project_files(project)
+            _project_sig[pid] = sig
+            meta = dict(_project_meta.get(pid) or {})
+            meta.update({
+                "id": pid, "name": project.get("name") or pid, "kind": project.get("kind") or "worker",
+                "enabled": bool(project.get("enabled", True)),
+                "auto_start": project.get("auto_start", True) is not False,
+                "start_command": project.get("start_command") or "",
+                "run_in_kaggle": project.get("run_in_kaggle") is not False,
+                "code_bytes": code_bytes,
+            })
+            meta.setdefault("status", "pending")
+            meta.setdefault("error", None)
+            _project_meta[pid] = meta
+        else:
+            _project_meta.setdefault(pid, {
+                "id": pid, "name": project.get("name") or pid, "kind": project.get("kind") or "worker",
+                "enabled": bool(project.get("enabled", True)),
+                "auto_start": project.get("auto_start", True) is not False,
+                "start_command": project.get("start_command") or "",
+                "run_in_kaggle": project.get("run_in_kaggle") is not False,
+                "code_bytes": project.get("_code_bytes", 0), "status": "pending", "error": None,
+            })
+
+        if not project.get("enabled", True) or project.get("run_in_kaggle") is False or (project.get("kind") or "") == "website":
+            if (project.get("kind") or "") != "website":
+                if pid in _desired_running or pid in _procs:
+                    _stop_local_project(pid)
+            continue
+
+        should_run = project.get("auto_start", True) is not False
+        if not should_run:
+            if pid in _desired_running or pid in _procs:
+                _stop_local_project(pid)
+            continue
+
+        if not existed or pid not in _desired_running:
+            _desired_running.add(pid)
+            with _control_lock:
+                _control[pid] = "running"
+            _ensure_project_thread(pid, project)
+            _say("[zex] project {} synced and queued to start".format(pid))
+            continue
+
+        if changed and pid in _desired_running:
+            with _control_lock:
+                _control[pid] = "restart"
+            with _proc_lock:
+                proc_pid = _procs.get(pid)
+            if proc_pid:
+                _kill_tree(proc_pid)
+            _ensure_project_thread(pid, project)
+            _say("[zex] project {} updated; restarting".format(pid))
+        elif pid in _desired_running:
+            _ensure_project_thread(pid, project)
+
+    for pid in list(_project_sig.keys()):
+        if pid not in incoming:
+            _say("[zex] project {} removed from active session".format(pid))
+            _stop_local_project(pid, remove=True)
+
+
+def _sync_bundle():
+    if not PANEL_URL or not WORKER_TOKEN:
+        return
+    url = PANEL_URL.rstrip("/") + "/api/worker/bundle?slot=" + str(SLOT).lower()
+    req = urllib.request.Request(url, headers={"X-ZEX-Worker-Token": WORKER_TOKEN})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.loads(resp.read().decode("utf-8") or "{}")
+    raw = "".join(str(payload.get("bundle") or "").split())
+    if not raw:
+        return
+    bundle = json.loads(gzip.decompress(base64.b64decode(raw)).decode("utf-8"))
+    _apply_bundle(bundle)
+    _say("[zex] live bundle synced projects={}".format(len(bundle.get("projects") or [])))
+    try:
+        _report_once()
+    except Exception:
+        pass
 
 
 def _project_env(project):
@@ -525,18 +714,9 @@ def _report_loop():
 
 def _run_project(project):
     pid = str(project.get("id", ""))
-    pdir = _safe_join(PROJECTS_DIR, pid)
-    command = (project.get("start_command") or "").strip() or _detect_command(project, pdir)
-    if (project.get("kind") or "") != "website":
-        _install_deps(pdir)
     if (project.get("kind") or "") == "website":
         _say("[zex] project {} is a static website (served by the panel)".format(pid))
         _project_meta.setdefault(pid, {})["status"] = "static"
-        return
-    if not command:
-        _say("[zex] project {} has no detected start command; skipped".format(pid))
-        _project_meta.setdefault(pid, {})["status"] = "error"
-        _project_meta[pid]["error"] = "no start command detected"
         return
     while not _stop.is_set():
         if ROLE != "active":
@@ -547,16 +727,27 @@ def _run_project(project):
         if time.time() < START_AFTER_EPOCH:
             _stop.wait(min(15, max(1, min(START_AFTER_EPOCH, STOP_AT) - time.time())))
             continue
+        project = _project_cache.get(pid, project)
+        pdir = _safe_join(PROJECTS_DIR, pid)
+        command = (project.get("start_command") or "").strip() or _detect_command(project, pdir)
         with _control_lock:
             ctrl = _control.get(pid, "running")
-        if ctrl == "stopped":
+        if ctrl in ("stopped", "kill"):
+            if ctrl == "kill" and pid not in _project_cache:
+                return
             _project_meta.setdefault(pid, {})["status"] = "stopped"
             _stop.wait(3)
             continue
         if ctrl == "restart":
             with _control_lock:
                 _control[pid] = "running"
+        if not command:
+            _say("[zex] project {} has no detected start command; skipped".format(pid))
+            _project_meta.setdefault(pid, {})["status"] = "error"
+            _project_meta[pid]["error"] = "no start command detected"
+            return
         try:
+            _install_deps(pdir)
             _project_meta.setdefault(pid, {})["status"] = "starting"
             proc = subprocess.Popen(
                 command, shell=True, cwd=pdir, env=_project_env(project),
@@ -581,6 +772,8 @@ def _run_project(project):
             with _control_lock:
                 ctrl = _control.get(pid, "running")
             if ctrl in ("stopped", "kill"):
+                if ctrl == "kill" and pid not in _project_cache:
+                    return
                 _project_meta.setdefault(pid, {})["status"] = "stopped"
                 _say("[zex] project {} stopped by command".format(pid))
                 _stop.wait(2)
@@ -613,8 +806,26 @@ def _command_loop():
             for item in payload.get("commands") or []:
                 pid = str(item.get("id") or "").strip()
                 action = str(item.get("action") or "").strip().lower()
-                if not pid or action not in ("start", "stop", "restart", "kill"):
+                if not pid or action not in ("start", "stop", "restart", "kill", "sync", "shutdown"):
                     continue
+                if action == "shutdown":
+                    _say("[zex] shutdown requested by panel")
+                    _stop.set()
+                    with _proc_lock:
+                        pids = list(_procs.values())
+                    for proc_pid in pids:
+                        _kill_tree(proc_pid)
+                    return
+                if action == "sync":
+                    try:
+                        _sync_bundle()
+                    except Exception as exc:
+                        _say("[zex] bundle sync failed: {}".format(exc))
+                    continue
+                if action in ("start", "restart"):
+                    _desired_running.add(pid)
+                if action in ("stop", "kill"):
+                    _desired_running.discard(pid)
                 with _control_lock:
                     _control[pid] = "running" if action == "start" else ("stopped" if action in ("stop", "kill") else "restart")
                 if action in ("stop", "kill", "restart"):
@@ -622,6 +833,10 @@ def _command_loop():
                         proc_pid = _procs.get(pid)
                     if proc_pid:
                         _kill_tree(proc_pid)
+                if action in ("start", "restart"):
+                    project = _project_cache.get(pid)
+                    if project:
+                        _ensure_project_thread(pid, project)
                 _say("[zex] command {} {}".format(action, pid))
             last_error = ""
         except Exception as exc:
@@ -666,9 +881,13 @@ def _start_projects(projects):
         if (project.get("kind") or "") == "website":
             _project_meta.setdefault(pid, {})["status"] = "static"
             continue
+        if project.get("auto_start", True) is False:
+            _project_meta.setdefault(pid, {})["status"] = "stopped"
+            continue
+        _desired_running.add(pid)
         with _control_lock:
             _control[pid] = "running"
-        threading.Thread(target=_run_project, args=(project,), daemon=True).start()
+        _ensure_project_thread(pid, project)
 
 
 def _write_status(state="running", detail=None):

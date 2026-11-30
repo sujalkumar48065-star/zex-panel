@@ -91,6 +91,7 @@ let state = {
   handover: null,
   pendingStart: null,
   pendingHandover: null,
+  rotation: null,
   lastRetry: 0,
   forceRotate: false,
   fallback: { active: false, reason: null, at: null },
@@ -118,7 +119,9 @@ function normalizeState() {
       };
     }
     state.sessions[slot].ref = SLOT_REF[slot];
+    state.sessions[slot].shutdownRequestedAt = Number(state.sessions[slot].shutdownRequestedAt || 0);
   }
+  state.rotation = state.rotation && typeof state.rotation === 'object' ? state.rotation : null;
   state.apiRequests = Number(state.apiRequests || 0);
   state.startedAt = state.startedAt || Date.now();
   state.settings = Object.assign({ name: 'ZEX PERSONAL PANEL', slug: 'zex' }, state.settings || {});
@@ -458,9 +461,9 @@ function saveProjects(reg) {
   return reg;
 }
 
-function bundleBase64() {
+function projectBundle() {
   const reg = loadProjects();
-  const bundle = {
+  return {
     version: reg.version,
     updated_at: reg.updated_at,
     projects: (reg.projects || []).map((p) => {
@@ -475,7 +478,9 @@ function bundleBase64() {
       return Object.assign({}, p, { files, run_in_kaggle: RUNTIME_MODE !== 'render' });
     }),
   };
-  const raw = Buffer.from(JSON.stringify(bundle), 'utf8');
+}
+function bundleBase64() {
+  const raw = Buffer.from(JSON.stringify(projectBundle()), 'utf8');
   return zlib.gzipSync(raw).toString('base64');
 }
 
@@ -525,6 +530,48 @@ function slotStop(slot) {
   if (!s) return 0;
   return s.stopAt || (s.startedAt ? s.startedAt + K.sessionMaxMs : 0);
 }
+function kernelStatusRunning(status) {
+  return ['RUNNING', 'QUEUED', 'PENDING'].includes(String(status || '').toUpperCase());
+}
+function queueWorkerAction(slot, id, action, persist) {
+  const s = SLOTS.includes(slot) ? slot : (state.active || 'a');
+  state.workerCommands[s] = state.workerCommands[s] || [];
+  state.workerCommands[s].push({ id: String(id || ''), action: String(action || ''), at: Date.now() });
+  if (state.workerCommands[s].length > 100) state.workerCommands[s] = state.workerCommands[s].slice(-100);
+  if (persist !== false) saveState();
+  return { ok: true, slot: s, id, action };
+}
+function requestStandbyShutdown(slot) {
+  const s = state.sessions[slot];
+  if (!s) return false;
+  const now = Date.now();
+  if (now - Number(s.shutdownRequestedAt || 0) < 120000) return false;
+  s.shutdownRequestedAt = now;
+  queueWorkerAction(slot, '__worker__', 'shutdown');
+  log('STAND-BY shutdown requested for session ' + slot.toUpperCase());
+  return true;
+}
+function requestRotation(reason, targetSlot) {
+  const cur = state.active || 'a';
+  const target = targetSlot === 'a' || targetSlot === 'b' ? targetSlot : (cur === 'a' ? 'b' : 'a');
+  if (target === cur) return { ok: false, error: 'target session is already active' };
+  if (state.rotation && state.rotation.slot === target) {
+    return { ok: true, scheduled: true, target, note: 'Rotation already queued.' };
+  }
+  state.rotation = { from: cur, slot: target, reason: reason || 'rotation', requestedAt: Date.now() };
+  state.forceRotate = false;
+  state.handover = null;
+  state.pendingHandover = null;
+  queueWorkerAction(cur, '__worker__', 'shutdown', false);
+  state.sessions[cur].shutdownRequestedAt = Date.now();
+  saveState();
+  log('ROTATION queued ' + cur + ' -> ' + target + ' (' + (reason || 'rotation') + ')');
+  scheduleFastTick();
+  return {
+    ok: true, scheduled: true, target,
+    note: 'Current session is stopping. The next session starts only after it fully stops; no overlap.',
+  };
+}
 
 async function startSession(slot, startAfterMs, reason) {
   if (state.syncing) return { ok: false, error: 'sync in progress' };
@@ -539,15 +586,18 @@ async function startSession(slot, startAfterMs, reason) {
     const r = await kagglePush(slot);
     const s = state.sessions[slot];
     if (r.ok) {
+      const other = slot === 'a' ? 'b' : 'a';
+      if (kernelStatusRunning(state.sessions[other].status) || workerStatus(other)) requestStandbyShutdown(other);
       s.startedAt = start * 1000;
       s.stopAt = stop * 1000;
       s.role = 'active';
-      const other = slot === 'a' ? 'b' : 'a';
-      state.sessions[other].role = 'idle';
+      s.shutdownRequestedAt = 0;
+      state.sessions[other].role = 'standby';
       state.active = slot;
       state.pendingStart = null;
       state.pendingHandover = null;
       state.handover = null;
+      state.rotation = null;
       state.deployPending = false;
       state.lastSync = Date.now();
       state.lastBackup = Date.now();
@@ -573,7 +623,7 @@ async function startSession(slot, startAfterMs, reason) {
   }
 }
 
-async function planHandover(reason) {
+async function planHandoverLegacy(reason) {
   if (state.syncing) return { ok: false, error: 'sync in progress' };
   if (state.handover || state.pendingHandover) return { ok: false, error: 'handover already queued' };
   const cur = state.active || 'a';
@@ -619,6 +669,10 @@ async function planHandover(reason) {
     state.syncReason = '';
     saveState();
   }
+}
+
+async function planHandover(reason) {
+  return requestRotation(reason || 'handover');
 }
 
 async function retryPending(force) {
@@ -669,19 +723,13 @@ async function requestDeploy(reason) {
   };
 }
 
-async function scheduleHandover(reason) {
+async function scheduleHandover(reason, targetSlot) {
   const cur = state.active || 'a';
-  const other = cur === 'a' ? 'b' : 'a';
-  if (!isSessionRunning(cur)) return startSession(other, 60000, reason);
-  const stop = slotStop(cur);
-  const lead = Math.min(10 * 60000, K.sessionMaxMs / 10);
-  if (stop - Date.now() > lead) {
-    state.forceRotate = true;
-    saveState();
-    log('HANDOVER scheduled at safe stop ' + new Date(stop + 60000).toISOString() + ' (' + reason + ')');
-    return { ok: true, scheduled: true, target: other, startAt: stop + 60000, note: 'Scheduled for the safe stop window (no duplicate execution).' };
+  const other = targetSlot || (cur === 'a' ? 'b' : 'a');
+  if (!isSessionRunning(cur) && !kernelStatusRunning(state.sessions[cur] && state.sessions[cur].status)) {
+    return startSession(other, 60000, reason);
   }
-  return planHandover(reason);
+  return requestRotation(reason, other);
 }
 
 function renderRequest(method, apiPath, body) {
@@ -768,6 +816,16 @@ async function renderFallback(reason) {
 }
 
 let ticking = false;
+let fastTickTimer = null;
+function scheduleFastTick() {
+  if (fastTickTimer) return;
+  fastTickTimer = setTimeout(async () => {
+    fastTickTimer = null;
+    await tick(true);
+    if (state.rotation) scheduleFastTick();
+  }, 15000);
+  if (fastTickTimer.unref) fastTickTimer.unref();
+}
 async function tick(force) {
   if (ticking) return;
   ticking = true;
@@ -777,53 +835,71 @@ async function tick(force) {
     await kaggleStatus('a', force);
     await kaggleStatus('b', force);
     if (await retryPending(force)) return;
-    const cur = state.active || 'a';
-    const s = state.sessions[cur];
     const now = Date.now();
+    const cur = state.active || 'a';
+    const other = cur === 'a' ? 'b' : 'a';
+
+    for (const slot of SLOTS) {
+      if (slot === cur) continue;
+      const standby = state.sessions[slot];
+      const w = workerStatus(slot);
+      if (kernelStatusRunning(standby.status) || (w && !w.stale)) requestStandbyShutdown(slot);
+    }
+
+    if (state.rotation) {
+      const from = state.rotation.from || other;
+      const target = state.rotation.slot || other;
+      const targetSession = state.sessions[target];
+      const targetWorker = workerStatus(target);
+      const targetTerminal = ['COMPLETE', 'CANCELED', 'ERROR'].includes(String(targetSession.status || '').toUpperCase());
+      const targetRunning = kernelStatusRunning(targetSession.status) || (!targetTerminal && !!(targetWorker && !targetWorker.stale));
+      if (targetRunning) {
+        if (requestStandbyShutdown(target)) log('ROTATION waiting for target ' + target.toUpperCase() + ' to stop');
+        scheduleFastTick();
+        return;
+      }
+      const fromSession = state.sessions[from];
+      const fromWorker = workerStatus(from);
+      const fromTerminal = ['COMPLETE', 'CANCELED', 'ERROR'].includes(String(fromSession.status || '').toUpperCase());
+      const fromRunning = kernelStatusRunning(fromSession.status) || (!fromTerminal && !!(fromWorker && !fromWorker.stale));
+      if (fromRunning) {
+        if (now - Number(fromSession.shutdownRequestedAt || 0) > 120000) {
+          fromSession.shutdownRequestedAt = now;
+          queueWorkerAction(from, '__worker__', 'shutdown', false);
+          saveState();
+          log('ROTATION waiting for session ' + from.toUpperCase() + ' to stop');
+        }
+        scheduleFastTick();
+        return;
+      }
+      log('TICK rotation starting ' + target.toUpperCase() + ' after ' + from.toUpperCase() + ' stopped');
+      state.rotation = null;
+      const r = await startSession(target, 60000, 'rotation');
+      if (!r.ok) {
+        state.lastFailedRotate = Date.now();
+        await renderFallback('kaggle rotation failed');
+      }
+      saveState();
+      return;
+    }
+
+    const s = state.sessions[cur];
     if (!s.startedAt) {
       log('TICK initial start');
       await startSession(cur, 60000, 'initial');
       return;
     }
-    if (state.handover && now > state.handover.startAt + 120000) {
-      log('HANDOVER complete; active=' + state.handover.slot);
-      state.handover = null;
-      saveState();
-    }
     const stopAt = s.stopAt || (s.startedAt + K.sessionMaxMs);
-    const lead = Math.min(10 * 60000, K.sessionMaxMs / 10);
-    if (state.forceRotate && now >= stopAt - lead) {
-      state.forceRotate = false;
-      await planHandover('manual-rotate');
-      return;
-    }
-    if (['ERROR', 'CANCELED', 'COMPLETE'].includes(s.status) && !state.handover) {
+    const expired = now >= stopAt + 120000;
+    const unhealthy = ['ERROR', 'CANCELED', 'COMPLETE'].includes(s.status) && now > (s.startedAt || 0) + 120000;
+    if (expired || unhealthy) {
       if (now - (state.lastFailedRotate || 0) < K.minPushGapMs) return;
-      log('TICK active session unhealthy: ' + s.status);
-      const other = cur === 'a' ? 'b' : 'a';
-      const r = await startSession(other, 60000, 'rotate-after-failure');
-      if (!r.ok) {
-        state.lastFailedRotate = now;
-        await renderFallback('kaggle session failure');
-      }
+      log('TICK active session ' + (expired ? 'expired' : 'unhealthy: ' + s.status) + '; stopping before next start');
+      requestRotation(expired ? 'expired' : 'rotate-after-failure', other);
+      scheduleFastTick();
       return;
     }
-    if (now >= stopAt + 120000 && !state.handover) {
-      if (now - (state.lastFailedRotate || 0) < K.minPushGapMs) return;
-      log('TICK active session expired; starting next');
-      const other = cur === 'a' ? 'b' : 'a';
-      const r = await startSession(other, 60000, 'expired');
-      if (!r.ok) {
-        state.lastFailedRotate = now;
-        await renderFallback('kaggle session expired');
-      }
-      return;
-    }
-    if (now >= stopAt - lead && !state.handover && !state.pendingHandover) {
-      log('TICK handover window; preparing next session');
-      const r = await planHandover('rotation');
-      if (!r.ok && !r.queued) await renderFallback('kaggle rotation failed');
-    }
+    if (stopAt - now < 15 * 60000) scheduleFastTick();
   } catch (e) {
     log('TICK error: ' + e.message);
   } finally {
@@ -880,11 +956,12 @@ function publicStatus() {
     alerts: currentAlerts(),
     notifications: { unread: (state.notifications || []).filter((n) => !n.read).length, total: (state.notifications || []).length },
     handover: state.handover,
+    rotation: state.rotation,
     pending: state.pendingHandover || state.pendingStart || null,
     log: memLog.slice(-120),
     limits: {
       stopSupported: false,
-      note: 'Kaggle-first: the active session runs projects and reports live CPU/RAM/storage to this panel. Each worker self-stops at its 12h limit; the next session is prepared in advance with a start time after the old stop, so there is no duplicate execution.',
+      note: 'Strict single session: only the active Kaggle kernel runs projects. The standby kernel is started only after the active kernel has fully stopped, so A and B never run together.',
     },
   };
 }
@@ -1802,20 +1879,42 @@ const server = http.createServer(async (req, res) => {
       if (commands.length) saveState();
       return json(res, 200, { ok: true, slot, commands });
     }
+    if (p === '/api/worker/bundle' && req.method === 'GET') {
+      const supplied = String(req.headers['x-zex-worker-token'] || '');
+      const expected = String(state.workerToken || '');
+      const a = Buffer.from(supplied);
+      const b = Buffer.from(expected);
+      if (!expected || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        return json(res, 401, { ok: false, error: 'invalid worker token' });
+      }
+      const reg = loadProjects();
+      return json(res, 200, {
+        ok: true,
+        version: reg.version,
+        updated_at: reg.updated_at,
+        projects: reg.projects.length,
+        bundle: bundleBase64(),
+      });
+    }
     if (!auth(req)) return json(res, 401, { ok: false, error: 'unauthorized' });
     if (p === '/api/worker/command' && req.method === 'POST') {
       const b = await readBody(req);
       const id = String(b.id || '').trim();
       const action = String(b.action || '').trim().toLowerCase();
       if (!id) return json(res, 400, { ok: false, error: 'id required' });
-      if (!['start', 'stop', 'restart', 'kill'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
+      if (!['start', 'stop', 'restart', 'kill', 'sync', 'shutdown'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
       const slot = ['a', 'b'].includes(String(b.slot || '').toLowerCase()) ? String(b.slot).toLowerCase() : (state.active || 'a');
-      state.workerCommands[slot] = state.workerCommands[slot] || [];
-      state.workerCommands[slot].push({ id, action, at: Date.now() });
-      if (state.workerCommands[slot].length > 100) state.workerCommands[slot] = state.workerCommands[slot].slice(-100);
-      saveState();
+      if (id !== '__worker__' && id !== '__bundle__') {
+        const reg = loadProjects();
+        const project = (reg.projects || []).find((x) => x.id === id);
+        if (!project) return json(res, 404, { ok: false, error: 'project not found' });
+        if (['start', 'restart'].includes(action)) project.auto_start = true;
+        if (['stop', 'kill'].includes(action)) project.auto_start = false;
+        saveProjects(reg);
+      }
+      queueWorkerAction(slot, id, action);
       log('WORKER command slot=' + slot.toUpperCase() + ' id=' + id + ' action=' + action);
-      return json(res, 200, { ok: true, slot, id, action });
+      return json(res, 200, { ok: true, slot, id, action, immediate: true });
     }
 
     if (p === '/api/status') {
@@ -1936,9 +2035,14 @@ const server = http.createServer(async (req, res) => {
       }
       const reg = { version: 1, updated_at: new Date().toISOString(), projects: next };
       saveProjects(reg);
+      if (RUNTIME_MODE !== 'render') {
+        const slot = state.active || 'a';
+        queueWorkerAction(slot, '__bundle__', 'sync', false);
+        saveState();
+      }
       notify('warn', 'Backup restored', next.length + ' project(s) replaced the registry.', 'backup-restore');
       log('BACKUP restored projects=' + next.length);
-      return json(res, 200, { ok: true, restored: next.length });
+      return json(res, 200, { ok: true, restored: next.length, immediate: true });
     }
     if (p === '/api/runtime' && req.method === 'GET') {
       return json(res, 200, { ok: true, mode: RUNTIME_MODE, projects: runtimeStatus() });
@@ -2055,17 +2159,26 @@ const server = http.createServer(async (req, res) => {
       saveProjects(reg);
       log('PROJECT saved: ' + project.id + ' kind=' + project.kind + ' cmd=' + (project.start_command || '—'));
       notify('info', 'Project saved', project.name || project.id, 'project-saved-' + project.id);
+      let dep;
       if (RUNTIME_MODE === 'render' && !process.env.ZEX_NO_RUNTIME) {
         if (project.kind === 'website') {
           stopProject(project.id, true);
         } else {
           syncRuntimeFiles(project, true);
-          if (project.auto_start === false) stopProject(project.id, true);
+          if (project.auto_start === false) await stopProject(project.id, true);
           else setTimeout(() => { startProject(project.id, { manual: true, force: true }); }, 200);
         }
+        dep = { ok: true, immediate: true, runtime: 'render' };
+      } else {
+        const slot = state.active || 'a';
+        queueWorkerAction(slot, '__bundle__', 'sync', false);
+        saveState();
+        dep = {
+          ok: true, immediate: true, runtime: 'kaggle', slot: slot.toUpperCase(),
+          note: 'Saved and applied to the active Kaggle session now.',
+        };
       }
       fireWebhooks('project.saved', { id: project.id, kind: project.kind, name: project.name });
-      const dep = await requestDeploy('project-save');
       return json(res, 200, { ok: true, project, public_url: apiPathForProject(project), deploy: dep });
     }
     if (p === '/api/projects' && req.method === 'DELETE') {
@@ -2078,14 +2191,20 @@ const server = http.createServer(async (req, res) => {
       storageCache.delete(id);
       log('PROJECT deleted: ' + id + ' (' + (before - reg.projects.length) + ')');
       notify('warn', 'Project deleted', id, 'project-deleted-' + id);
+      let dep;
       if (RUNTIME_MODE === 'render' && !process.env.ZEX_NO_RUNTIME) {
         const rr = runtimeEntry(id);
         rr.cancelled = true;
         rr.stopRequested = true;
         stopProject(id, true).then(() => { runtime.delete(id); try { fs.rmSync(path.join(RUNTIME_DIR, id), { recursive: true, force: true }); } catch (e) {} });
+        dep = { ok: true, immediate: true, runtime: 'render' };
+      } else {
+        const slot = state.active || 'a';
+        queueWorkerAction(slot, '__bundle__', 'sync', false);
+        saveState();
+        dep = { ok: true, immediate: true, runtime: 'kaggle', slot: slot.toUpperCase() };
       }
       fireWebhooks('project.deleted', { id, removed: before - reg.projects.length });
-      const dep = await requestDeploy('project-delete');
       return json(res, 200, { ok: true, removed: before - reg.projects.length, deploy: dep });
     }
     if (p === '/api/deploy' && req.method === 'POST') {
@@ -2096,16 +2215,16 @@ const server = http.createServer(async (req, res) => {
       const b = await readBody(req);
       const slot = b.slot === 'b' ? 'b' : 'a';
       const cur = state.active || 'a';
-      if (slot !== cur && isSessionRunning(cur)) {
-        const r = await scheduleHandover('manual-start');
-        return json(res, 202, Object.assign({ slot, scheduled: true, note: 'Current session runs until its stop time; new session starts right after.' }, r));
+      if (slot !== cur) {
+        const r = requestRotation('manual-start', slot);
+        return json(res, 202, Object.assign({ slot }, r));
       }
-      const r = await startSession(slot, 60000, 'manual-start');
+      const r = await startSession(slot, 60000, 'manual-restart');
       return json(res, 202, Object.assign({ slot }, r));
     }
     if (p === '/api/session/rotate' && req.method === 'POST') {
-      const r = await scheduleHandover('manual-rotate');
-      return json(res, 202, Object.assign({ note: 'Safe handover: new session starts after the current stop time.' }, r));
+      const r = requestRotation('manual-rotate');
+      return json(res, 202, r);
     }
     if (p === '/api/session/refresh' && req.method === 'POST') {
       await tick(true);
