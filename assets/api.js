@@ -103,9 +103,9 @@ function renderKaggleSessions(){
   kgSet('kgWorkerRam',ws&&ws.memory?fmtBytes(ws.memory.usedBytes)+' / '+fmtBytes(ws.memory.totalBytes):'—');
   kgSet('kgWorkerStorage',ws&&ws.disk?fmtBytes(ws.disk.usedBytes)+' / '+fmtBytes(ws.disk.totalBytes):'—');
   kgSet('kgWorkerAt',wa?new Date(wa.receivedAt).toLocaleTimeString()+(wa.stale?' · STALE':''):'—');
-  let next='Exactly one Kaggle session runs projects. Next session is prepared before the 12h stop so there is no duplicate bot.';
-  if(s.pending&&s.pending.startAt)next='Next '+String(s.pending.slot||'').toUpperCase()+' starts '+new Date(s.pending.startAt).toLocaleString()+' · '+String(s.pending.reason||'handover');
-  else if(s.handover&&s.handover.startAt)next='Handover ready: next session starts '+new Date(s.handover.startAt).toLocaleString();
+  let next='Strict single-session mode: only one Kaggle session runs projects; the next starts after the current fully stops.';
+  if(s.rotation&&s.rotation.slot)next='Session '+String(s.rotation.slot||'').toUpperCase()+' will start only after '+String(s.rotation.from||'').toUpperCase()+' stops.';
+  else if(s.pending&&s.pending.startAt)next='Next '+String(s.pending.slot||'').toUpperCase()+' starts '+new Date(s.pending.startAt).toLocaleString()+' · '+String(s.pending.reason||'handover');
   else if(s.enabled===false)next='Auto-rotation paused. Current Kaggle worker keeps running until its 12h stop.';
   kgSet('kgNext',next);
 }
@@ -191,7 +191,7 @@ async function loadFiles(){
   if(!p){if(title)title.textContent='Project files';if(table)table.innerHTML='<div class="empty">No projects yet. Create one first.</div>';return}
   sel.value=p.id;fmTargetId=p.id;
   if(title)title.textContent='▱　/'+p.id;
-  if(note)note.textContent=p.kind==='website'?('Public URL: '+siteUrl(p)+' · uploads are live within 60 seconds.'):('Live in the Kaggle worker · auto-restarts after the next deploy/handover · '+(p.start_command||'auto-detect pending'));
+  if(note)note.textContent=p.kind==='website'?('Public URL: '+siteUrl(p)+' · uploads are live within 60 seconds.'):('Live in the active Kaggle session · use Console for immediate start/stop · '+(p.start_command||'auto-detect pending'));
   const files=Object.entries(p.files||{}).sort((a,b)=>a[0].localeCompare(b[0]));
   if(table)table.innerHTML=files.length?`<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Modified</th></tr></thead><tbody>${files.map(([name,content])=>`<tr><td>${/\.html?$/i.test(name)?'◇':'◇'} ${zpEsc(name)}</td><td>${zpEsc(name.split('.').pop()||'file')}</td><td>${fmtBytes(contentSize(content))}</td><td>—</td></tr>`).join('')}</tbody></table></div>`:'<div class="empty">No files in this project yet.</div>';
 }

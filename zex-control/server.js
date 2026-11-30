@@ -438,8 +438,9 @@ async function kaggleStatus(slot, force) {
     s.status = String(r.status || 'UNKNOWN').toUpperCase();
     s.failure = r.failure || null;
   } else {
-    s.status = 'UNKNOWN';
-    s.failure = r.error || 'status error';
+    const failure = String(r.error || 'status error');
+    s.status = /404|not found|does not exist/i.test(failure) ? 'COMPLETE' : 'UNKNOWN';
+    s.failure = failure;
   }
   saveState();
   return { ok: r.ok, status: s.status, failure: s.failure };
@@ -700,6 +701,10 @@ function isSessionRunning(slot) {
   const s = state.sessions[slot];
   if (!s || !s.startedAt) return false;
   if (['ERROR', 'CANCELED', 'COMPLETE'].includes(s.status)) return false;
+  if (String(s.status || '').toUpperCase() === 'UNKNOWN') {
+    const w = workerStatus(slot);
+    return !!(w && !w.stale);
+  }
   return Date.now() < (s.stopAt || s.startedAt + K.sessionMaxMs);
 }
 
@@ -915,7 +920,7 @@ function publicStatus() {
     sessions[slot] = {
       slot, ref: s.ref, status: s.status, role: s.role, version: s.version,
       lastPush: s.lastPush, startedAt: s.startedAt, stopAt: s.stopAt, lastCheck: s.lastCheck,
-      failure: s.failure, remainingMs: remainingMs(slot), running: isSessionRunning(slot),
+      failure: s.failure, remainingMs: isSessionRunning(slot) ? remainingMs(slot) : null, running: isSessionRunning(slot),
       worker: workerStatus(slot) ? {
         receivedAt: workerStatus(slot).receivedAt, ageMs: workerStatus(slot).ageMs,
         stale: workerStatus(slot).stale, role: workerStatus(slot).role,
