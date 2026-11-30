@@ -17,6 +17,7 @@
     "repo": "https://github.com/sujalkumar48065-star/zex-hosting2x-h2",
     "branch": "main",
     "rootDir": "vip",
+    "panelServiceId": "srv-dc3i1q2jnfac73aq3to0",
     "failoverServiceIds": [],
     "failoverAfterFailures": 2
   },

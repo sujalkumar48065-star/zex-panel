@@ -1,5 +1,5 @@
 function reloadCurrentPage(){
-  const loaders={overview:loadOverview,projects:loadProjects,project:loadProjectDetail,deployments:loadDeployments,console:loadConsole,files:loadFiles,backups:loadBackups,monitoring:loadMonitoring,api:loadApi,settings:loadSettings,webhooks:loadWebhooks,admin:loadAdmin,runtime:loadRuntime};
+  const loaders={overview:loadOverview,projects:loadProjects,project:loadProjectDetail,deployments:loadDeployments,console:loadConsole,files:loadFiles,backups:loadBackups,monitoring:loadMonitoring,api:loadApi,settings:loadSettings,webhooks:loadWebhooks,security:loadSecurity,admin:loadAdmin,runtime:loadRuntime};
   if(loaders[current])loaders[current]();
 }
 async function copyMasterKey(){
@@ -64,7 +64,7 @@ document.addEventListener('click',async e=>{
   toast('This action is not available.');
 });
 $('#menuBtn').addEventListener('click',()=>$('#sidebar').classList.toggle('open'));
-$('#notifBtn').addEventListener('click',async()=>{try{const s=await zexApi('/api/status');toast('Session '+(s.active||'—').toUpperCase()+' · '+((s.projects&&s.projects.count)||0)+' project(s) · '+((s.failures||0))+' failure(s)')}catch(e){toast(e.message)}});
+$('#notifBtn').addEventListener('click',async()=>{if(typeof toggleNotifications==='function'){toggleNotifications();return}try{const s=await zexApi('/api/status');toast('Session '+(s.active||'—').toUpperCase()+' · '+((s.projects&&s.projects.count)||0)+' project(s) · '+((s.failures||0))+' failure(s)')}catch(e){toast(e.message)}});
 $('#helpBtn').addEventListener('click',()=>{current='api';render()});
 $('#modalCancel').addEventListener('click',()=>$('#modalBackdrop').classList.remove('show'));
 $('#modalBackdrop').addEventListener('click',e=>{if(e.target.id==='modalBackdrop')e.currentTarget.classList.remove('show')});

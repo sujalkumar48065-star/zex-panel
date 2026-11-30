@@ -7,6 +7,7 @@ async function zexApi(p,method='GET',body){
       const txt=await r.text();let d;try{d=JSON.parse(txt)}catch(e){d={error:txt}};
       if(r.status===401){try{sessionStorage.removeItem('zex_token');sessionStorage.removeItem('zex_panel_auth_v1')}catch(e){};if(!/login\.html$/.test(location.pathname))location.replace('login.html')}
       if(r.status>=500&&method==='GET'&&i<attempts-1){await new Promise(x=>setTimeout(x,700*(i+1)));continue}
+      if(method==='GET'&&r.ok){window.zexLastRefresh=Date.now();if(typeof updateRefreshState==='function')updateRefreshState()}
       if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d
     }catch(e){lastErr=e;if(method==='GET'&&i<attempts-1){await new Promise(x=>setTimeout(x,700*(i+1)));continue}throw e}
   }

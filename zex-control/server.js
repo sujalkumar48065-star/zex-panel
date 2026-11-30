@@ -36,6 +36,7 @@ function readSecret(name, envName) {
   try { return fs.readFileSync(path.join(SECRETS, name), 'utf8').trim(); } catch (e) { return ''; }
 }
 const RENDER_KEY = readSecret('render.key', 'RENDER_API_KEY');
+const RENDER_SERVICE_ID = process.env.RENDER_SERVICE_ID || (cfg.render && cfg.render.panelServiceId) || 'srv-dc3i1q2jnfac73aq3to0';
 let KAGGLE_CREDS = {};
 if (process.env.ZEX_KAGGLE_USER && process.env.ZEX_KAGGLE_KEY) {
   KAGGLE_CREDS = { username: process.env.ZEX_KAGGLE_USER, key: process.env.ZEX_KAGGLE_KEY };
@@ -98,6 +99,11 @@ let state = {
   startedAt: Date.now(),
   settings: { name: 'ZEX PERSONAL PANEL', slug: 'zex' },
   webhooks: [],
+  webhookLog: [],
+  notifications: [],
+  metricsHistory: [],
+  lastFailureAt: 0,
+  panelPasswordHash: null,
   worker: {},
   workerCommands: { a: [], b: [] },
   workerToken: null,
@@ -117,6 +123,10 @@ function normalizeState() {
   state.startedAt = state.startedAt || Date.now();
   state.settings = Object.assign({ name: 'ZEX PERSONAL PANEL', slug: 'zex' }, state.settings || {});
   state.webhooks = Array.isArray(state.webhooks) ? state.webhooks : [];
+  state.webhookLog = Array.isArray(state.webhookLog) ? state.webhookLog.slice(-100) : [];
+  state.notifications = Array.isArray(state.notifications) ? state.notifications.slice(-120) : [];
+  state.metricsHistory = Array.isArray(state.metricsHistory) ? state.metricsHistory.slice(-120) : [];
+  state.lastFailureAt = Number(state.lastFailureAt || 0);
   state.worker = state.worker && typeof state.worker === 'object' ? state.worker : {};
   state.workerCommands = state.workerCommands && typeof state.workerCommands === 'object' ? state.workerCommands : {};
   for (const slot of SLOTS) state.workerCommands[slot] = Array.isArray(state.workerCommands[slot]) ? state.workerCommands[slot].slice(-100) : [];
@@ -126,6 +136,126 @@ normalizeState();
 
 const tokens = new Map();
 const memLog = [];
+
+function tokenId(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex').slice(0, 12);
+}
+function hashPanelPassword(value) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(String(value || ''), salt, 64).toString('hex');
+  return { salt, hash };
+}
+function verifyPanelPassword(value) {
+  const supplied = String(value || '');
+  if (state.panelPasswordHash && state.panelPasswordHash.salt && state.panelPasswordHash.hash) {
+    try {
+      const got = crypto.scryptSync(supplied, state.panelPasswordHash.salt, 64);
+      const expected = Buffer.from(state.panelPasswordHash.hash, 'hex');
+      return got.length === expected.length && crypto.timingSafeEqual(got, expected);
+    } catch (e) { return false; }
+  }
+  return supplied === String(PANEL_PASSWORD || '');
+}
+function requestIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (fwd || req.socket.remoteAddress || '').replace(/^::ffff:/, '').slice(0, 80);
+}
+function fmtDuration(ms) {
+  const s = Math.max(0, Math.floor(Number(ms || 0) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return (h ? h + 'h ' : '') + m + 'm';
+}
+function createPanelToken(req) {
+  const t = crypto.randomBytes(24).toString('hex');
+  const now = Date.now();
+  tokens.set(t, {
+    exp: now + 12 * 3600 * 1000,
+    createdAt: now,
+    lastSeen: now,
+    ip: requestIp(req),
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 180),
+  });
+  return t;
+}
+function currentToken(req) {
+  const m = String(req.headers.authorization || '').match(/^Bearer (.+)$/);
+  return m ? m[1] : '';
+}
+function panelSessions(req) {
+  const now = Date.now();
+  const current = currentToken(req);
+  const list = [];
+  for (const [token, meta] of tokens.entries()) {
+    if (!meta || meta.exp < now) { tokens.delete(token); continue; }
+    list.push({
+      id: tokenId(token),
+      createdAt: meta.createdAt,
+      lastSeen: meta.lastSeen,
+      expiresAt: meta.exp,
+      ip: meta.ip || '',
+      userAgent: meta.userAgent || '',
+      current: token === current,
+    });
+  }
+  return list.sort((a, b) => Number(b.current) - Number(a.current) || b.lastSeen - a.lastSeen);
+}
+function notify(level, title, message, key) {
+  const k = key || title;
+  const last = (state.notifications || []).slice(-1)[0];
+  if (last && last.key === k && Date.now() - Number(last.at || 0) < 10 * 60 * 1000) return;
+  state.notifications = (state.notifications || []).concat([{
+    id: 'nt-' + crypto.randomBytes(4).toString('hex'),
+    at: Date.now(), level: level || 'info', title, message: String(message || ''),
+    key: k, read: false,
+  }]).slice(-120);
+  saveState();
+}
+function currentAlerts() {
+  const alerts = [];
+  const active = state.active || 'a';
+  const rem = remainingMs(active);
+  const w = workerStatus(active);
+  if (!isSessionRunning(active)) {
+    alerts.push({ key: 'session-down', severity: 'error', title: 'Active Kaggle session is not running', detail: 'Start or rotate a session from Infrastructure.', page: 'runtime' });
+  } else if (rem != null && rem < 60 * 60 * 1000) {
+    alerts.push({ key: 'session-expiring', severity: 'warn', title: 'Active session expires soon', detail: fmtDuration(rem) + ' remaining before Kaggle stops it.', page: 'runtime' });
+  }
+  if (!w) {
+    alerts.push({ key: 'worker-missing', severity: 'warn', title: 'Worker heartbeat not received', detail: 'No worker report yet from the active session.', page: 'monitoring' });
+  } else if (w.stale) {
+    alerts.push({ key: 'worker-stale', severity: 'error', title: 'Worker heartbeat is stale', detail: 'Last report was ' + fmtDuration(w.ageMs) + ' ago.', page: 'monitoring' });
+  }
+  if (state.deployPending) {
+    alerts.push({ key: 'deploy-pending', severity: 'info', title: 'Deploy pending safe handover', detail: 'Changes are queued for the next safe sync.', page: 'deployments' });
+  }
+  if (state.handover || state.pendingHandover) {
+    const h = state.handover || state.pendingHandover;
+    alerts.push({ key: 'handover-queued', severity: 'info', title: 'Handover queued', detail: 'Session ' + String(h.slot || '').toUpperCase() + ' is ' + (state.handover ? 'ready' : 'pending') + '.', page: 'runtime' });
+  }
+  if (state.lastFailureAt && Date.now() - state.lastFailureAt < 24 * 3600 * 1000) {
+    alerts.push({ key: 'recent-failure', severity: 'warn', title: 'Recent backend failure', detail: 'Last failure was ' + fmtDuration(Date.now() - state.lastFailureAt) + ' ago.', page: 'console' });
+  }
+  if (state.fallback && state.fallback.active) {
+    alerts.push({ key: 'fallback-active', severity: 'warn', title: 'Render fallback is active', detail: 'Kaggle runtime may be unavailable.', page: 'runtime' });
+  }
+  return alerts;
+}
+function recordMetricsHistory(snapshot) {
+  try {
+    const last = (state.metricsHistory || []).slice(-1)[0];
+    if (last && snapshot.at - last.at < 55000) return;
+    const point = {
+      at: snapshot.at,
+      cpu: snapshot.system && snapshot.system.cpuPercent != null ? snapshot.system.cpuPercent : null,
+      ram: snapshot.system && snapshot.system.memory ? snapshot.system.memory.percent : null,
+      disk: snapshot.system && snapshot.system.disk ? snapshot.system.disk.percent : null,
+      running: snapshot.totals ? snapshot.totals.running : 0,
+      memoryMb: snapshot.totals ? snapshot.totals.memoryMb : 0,
+    };
+    state.metricsHistory = (state.metricsHistory || []).concat(point).slice(-120);
+  } catch (e) {}
+}
 
 function saveState() {
   try { fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2)); } catch (e) { log('FAIL save state: ' + e.message); }
@@ -382,6 +512,7 @@ async function kagglePush(slot) {
     s.status = 'ERROR';
     s.failure = parsed.error || (r && r.error) || 'push failed';
     state.failures++;
+    state.lastFailureAt = Date.now();
     log('PUSH fail ' + slot + ' :: ' + String(s.failure).slice(0, 240));
     r.ok = false;
   }
@@ -423,13 +554,16 @@ async function startSession(slot, startAfterMs, reason) {
       state.history.push({ at: now, reason: state.syncReason, active: slot });
       if (state.history.length > 40) state.history.shift();
       log('START ok ' + slot + ' starts=' + new Date(start * 1000).toISOString() + ' stop=' + new Date(stop * 1000).toISOString());
+      notify('success', 'Session ' + slot.toUpperCase() + ' started', 'Starts ' + new Date(start * 1000).toLocaleString() + ' · stops ' + new Date(stop * 1000).toLocaleString(), 'session-start-' + slot);
       saveState();
       return { ok: true, slot, startAt: start * 1000, stopAt: stop * 1000 };
     }
     s.status = 'ERROR';
     state.pendingStart = { slot, startAt: start * 1000, stopAt: stop * 1000, reason: state.syncReason };
     state.failures++;
+    state.lastFailureAt = Date.now();
     log('START failed ' + slot + ' :: ' + String(s.failure || '').slice(0, 200));
+    notify('error', 'Session ' + slot.toUpperCase() + ' start failed', String(s.failure || 'push failed'), 'session-start-fail-' + slot);
     saveState();
     return { ok: false, slot, error: s.failure || 'push failed', queued: true };
   } finally {
@@ -469,12 +603,15 @@ async function planHandover(reason) {
       state.history.push({ at: Date.now(), reason: state.syncReason, active: target });
       if (state.history.length > 40) state.history.shift();
       log('HANDOVER ok ' + cur + ' -> ' + target + ' starts=' + new Date(start * 1000).toISOString());
+      notify('success', 'Handover prepared: session ' + target.toUpperCase(), 'Starts ' + new Date(start * 1000).toLocaleString() + ' · safe rotation', 'handover-' + target);
       saveState();
       return { ok: true, slot: target, startAt: start * 1000, stopAt: stop * 1000 };
     }
     state.pendingHandover = { slot: target, startAt: start * 1000, stopAt: stop * 1000, reason: state.syncReason };
     state.failures++;
+    state.lastFailureAt = Date.now();
     log('HANDOVER queued (push failed) ' + target + ' :: ' + String(s.failure || '').slice(0, 200));
+    notify('error', 'Handover push failed', String(s.failure || 'push failed'), 'handover-fail-' + target);
     saveState();
     return { ok: false, slot: target, error: s.failure || 'push failed', queued: true };
   } finally {
@@ -588,6 +725,25 @@ async function renderServices() {
       url: (x.service.serviceDetails && x.service.serviceDetails.url) || '',
       suspended: x.service.suspended || 'not_suspended',
     })),
+  };
+}
+async function renderDeploys() {
+  const r = await renderRequest('GET', '/services/' + encodeURIComponent(RENDER_SERVICE_ID) + '/deploys?limit=12');
+  if (!r.ok) return { ok: false, deploys: [], error: r.error || ('HTTP ' + r.status) };
+  return {
+    ok: true,
+    serviceId: RENDER_SERVICE_ID,
+    deploys: (r.data || []).map((x) => {
+      const d = x.deploy || x;
+      return {
+        id: d.id,
+        status: d.status,
+        commitId: d.commit && d.commit.id ? d.commit.id : '',
+        commitMessage: d.commit && d.commit.message ? String(d.commit.message).split('\n')[0].slice(0, 120) : '',
+        createdAt: d.createdAt || d.finishedAt || null,
+        finishedAt: d.finishedAt || null,
+      };
+    }),
   };
 }
 
@@ -721,6 +877,8 @@ function publicStatus() {
     lastTick: state.lastTick,
     failures: state.failures,
     deployPending: !!state.deployPending,
+    alerts: currentAlerts(),
+    notifications: { unread: (state.notifications || []).filter((n) => !n.read).length, total: (state.notifications || []).length },
     handover: state.handover,
     pending: state.pendingHandover || state.pendingStart || null,
     log: memLog.slice(-120),
@@ -1461,7 +1619,10 @@ function metricsSnapshot() {
     storageBytes: projects.reduce((a, p) => a + (p.storageBytes || 0), 0),
     memoryMb: Math.round(projects.reduce((a, p) => a + (p.memoryMb || 0), 0) * 10) / 10,
   };
-  return { ok: true, at: Date.now(), system: systemMetrics(), worker: workerSummary(), projects, totals };
+  const snapshot = { ok: true, at: Date.now(), system: systemMetrics(), worker: workerSummary(), projects, totals };
+  recordMetricsHistory(snapshot);
+  snapshot.history = (state.metricsHistory || []).slice(-120);
+  return snapshot;
 }
 function runtimeLogs(id) {
   const workerLog = workerProjectLogs.get(id) || [];
@@ -1547,19 +1708,35 @@ function serveAsset(req, res, url) {
   res.writeHead(200, { 'Content-Type': mime, 'Content-Length': buf.length, 'Cache-Control': 'public, max-age=300' });
   return res.end(req.method === 'HEAD' ? undefined : buf);
 }
-function fireWebhooks(event, payload) {
-  const hooks = (state.webhooks || []).filter((w) => w && w.enabled !== false && (!w.event || w.event === event));
+function fireWebhooks(event, payload, options) {
+  const opt = options || {};
+  const hooks = (state.webhooks || []).filter((w) => w && w.enabled !== false && (!w.event || w.event === event) && (!opt.hookId || w.id === opt.hookId));
   for (const w of hooks) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 6000);
     fetch(w.url, {
       method: 'POST', signal: ctrl.signal,
       headers: { 'Content-Type': 'application/json', 'User-Agent': 'zex-cloud-panel' },
-      body: JSON.stringify({ event, at: new Date().toISOString(), data: payload }),
-    }).then((r) => log('WEBHOOK ' + event + ' -> ' + w.url + ' HTTP ' + r.status))
-      .catch((e) => log('WEBHOOK failed ' + event + ' -> ' + w.url + ': ' + e.message))
-      .finally(() => clearTimeout(timer));
+      body: JSON.stringify({ event, at: new Date().toISOString(), test: !!opt.test, data: payload }),
+    }).then((r) => {
+      state.webhookLog = (state.webhookLog || []).concat([{
+        id: w.id, event, url: w.url, at: Date.now(), status: r.status, ok: r.ok,
+        error: r.ok ? null : ('HTTP ' + r.status), test: !!opt.test,
+      }]).slice(-100);
+      saveState();
+      log('WEBHOOK ' + event + ' -> ' + w.url + ' HTTP ' + r.status);
+      if (!r.ok) notify('warn', 'Webhook delivery failed', event + ' → HTTP ' + r.status, 'webhook-fail-' + w.id);
+    }).catch((e) => {
+      state.webhookLog = (state.webhookLog || []).concat([{
+        id: w.id, event, url: w.url, at: Date.now(), status: 0, ok: false,
+        error: String(e.message || e).slice(0, 200), test: !!opt.test,
+      }]).slice(-100);
+      saveState();
+      log('WEBHOOK failed ' + event + ' -> ' + w.url + ': ' + e.message);
+      notify('warn', 'Webhook delivery failed', event + ' → ' + String(e.message || e).slice(0, 160), 'webhook-fail-' + w.id);
+    }).finally(() => clearTimeout(timer));
   }
+  return hooks.length;
 }
 
 
@@ -1584,12 +1761,11 @@ const server = http.createServer(async (req, res) => {
     if (p === '/s' || p.startsWith('/s/')) return serveSite(req, res, url);
     if (p === '/api/login' && req.method === 'POST') {
       const b = await readBody(req);
-      if (String(b.password || '') !== String(PANEL_PASSWORD)) {
+      if (!verifyPanelPassword(b.password)) {
         await new Promise((r) => setTimeout(r, 400));
         return json(res, 401, { ok: false, error: 'wrong password' });
       }
-      const t = crypto.randomBytes(24).toString('hex');
-      tokens.set(t, Date.now() + 12 * 3600 * 1000);
+      const t = createPanelToken(req);
       return json(res, 200, { ok: true, token: t });
     }
     if (p === '/api/health') return json(res, 200, { ok: true });
@@ -1645,6 +1821,70 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/status') {
       return json(res, 200, publicStatus());
     }
+    if (p === '/api/alerts' && req.method === 'GET') {
+      return json(res, 200, { ok: true, alerts: currentAlerts() });
+    }
+    if (p === '/api/notifications' && req.method === 'GET') {
+      const list = (state.notifications || []).slice(-80).reverse();
+      return json(res, 200, { ok: true, notifications: list, unread: list.filter((n) => !n.read).length });
+    }
+    if (p === '/api/notifications/read' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (b.all) (state.notifications || []).forEach((n) => { n.read = true; });
+      else {
+        const id = String(b.id || '');
+        (state.notifications || []).forEach((n) => { if (n.id === id) n.read = true; });
+      }
+      saveState();
+      return json(res, 200, { ok: true, unread: (state.notifications || []).filter((n) => !n.read).length });
+    }
+    if (p === '/api/notifications/clear' && req.method === 'POST') {
+      state.notifications = [];
+      saveState();
+      return json(res, 200, { ok: true, unread: 0 });
+    }
+    if (p === '/api/metrics/history' && req.method === 'GET') {
+      return json(res, 200, { ok: true, history: (state.metricsHistory || []).slice(-120) });
+    }
+    if (p === '/api/security/sessions' && req.method === 'GET') {
+      return json(res, 200, { ok: true, sessions: panelSessions(req) });
+    }
+    if (p === '/api/security/sessions/revoke' && req.method === 'POST') {
+      const b = await readBody(req);
+      const current = currentToken(req);
+      const currentId = tokenId(current);
+      let removed = 0;
+      if (b.all) {
+        for (const [tok] of tokens.entries()) {
+          if (b.keepCurrent !== false && tokenId(tok) === currentId) continue;
+          tokens.delete(tok);
+          removed++;
+        }
+      } else {
+        const id = String(b.id || '');
+        if (id === currentId) return json(res, 400, { ok: false, error: 'cannot revoke the current session' });
+        for (const [tok] of tokens.entries()) {
+          if (tokenId(tok) === id) { tokens.delete(tok); removed++; }
+        }
+      }
+      log('SECURITY revoked panel session(s): ' + removed);
+      return json(res, 200, { ok: true, removed, sessions: panelSessions(req) });
+    }
+    if (p === '/api/security/password' && req.method === 'POST') {
+      const b = await readBody(req);
+      if (!verifyPanelPassword(b.currentPassword)) return json(res, 403, { ok: false, error: 'current password is incorrect' });
+      const next = String(b.newPassword || '');
+      if (next.length < 8) return json(res, 400, { ok: false, error: 'new password must be at least 8 characters' });
+      state.panelPasswordHash = hashPanelPassword(next);
+      const current = currentToken(req);
+      for (const [tok] of tokens.entries()) {
+        if (tok !== current) tokens.delete(tok);
+      }
+      saveState();
+      log('SECURITY panel password updated');
+      notify('success', 'Panel password updated', 'Other active sessions were signed out.', 'security-password');
+      return json(res, 200, { ok: true, note: 'Password updated. Other sessions were revoked.' });
+    }
     if (p === '/api/session/activate' && req.method === 'POST') {
       const b = await readBody(req);
       const slot = b.slot === 'b' ? 'b' : 'a';
@@ -1672,6 +1912,33 @@ const server = http.createServer(async (req, res) => {
         ok: true, lastBackup: state.lastBackup || null, lastSync: state.lastSync || null,
         history: (state.history || []).slice(-40).reverse(),
       });
+    }
+    if (p === '/api/backup/export' && req.method === 'GET') {
+      const reg = loadProjects();
+      const body = JSON.stringify(reg, null, 2);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="zex-backup-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json"',
+        'Cache-Control': 'no-store',
+      });
+      return res.end(body);
+    }
+    if (p === '/api/backup/restore' && req.method === 'POST') {
+      const b = await readBody(req);
+      const bundle = b.bundle || b;
+      if (!bundle || !Array.isArray(bundle.projects)) return json(res, 400, { ok: false, error: 'invalid backup bundle' });
+      const next = [];
+      for (const raw of bundle.projects.slice(0, 200)) {
+        const project = normalizeProject(raw);
+        const err = projectError(project);
+        if (err) return json(res, 400, { ok: false, error: project.id + ': ' + err });
+        next.push(project);
+      }
+      const reg = { version: 1, updated_at: new Date().toISOString(), projects: next };
+      saveProjects(reg);
+      notify('warn', 'Backup restored', next.length + ' project(s) replaced the registry.', 'backup-restore');
+      log('BACKUP restored projects=' + next.length);
+      return json(res, 200, { ok: true, restored: next.length });
     }
     if (p === '/api/runtime' && req.method === 'GET') {
       return json(res, 200, { ok: true, mode: RUNTIME_MODE, projects: runtimeStatus() });
@@ -1728,7 +1995,11 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true, settings: next });
     }
     if (p === '/api/webhooks' && req.method === 'GET') {
-      return json(res, 200, { ok: true, webhooks: state.webhooks || [] });
+      return json(res, 200, {
+        ok: true,
+        webhooks: state.webhooks || [],
+        deliveries: (state.webhookLog || []).slice(-40).reverse(),
+      });
     }
     if (p === '/api/webhooks' && req.method === 'POST') {
       const b = await readBody(req);
@@ -1745,6 +2016,23 @@ const server = http.createServer(async (req, res) => {
       state.webhooks.push(hook);
       saveState();
       log('WEBHOOK saved: ' + hook.id);
+      return json(res, 200, { ok: true, webhook: hook, webhooks: state.webhooks });
+    }
+    if (p === '/api/webhooks/test' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '');
+      const hook = (state.webhooks || []).find((w) => w.id === id);
+      if (!hook) return json(res, 404, { ok: false, error: 'webhook not found' });
+      const sent = fireWebhooks(hook.event || 'project.saved', { test: true, id: hook.id }, { test: true, hookId: hook.id });
+      return json(res, 200, { ok: sent > 0, sent, note: 'Test event sent. Delivery appears in history after it completes.' });
+    }
+    if (p === '/api/webhooks/toggle' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '');
+      const hook = (state.webhooks || []).find((w) => w.id === id);
+      if (!hook) return json(res, 404, { ok: false, error: 'webhook not found' });
+      hook.enabled = b.enabled !== false;
+      saveState();
       return json(res, 200, { ok: true, webhook: hook, webhooks: state.webhooks });
     }
     if (p === '/api/webhooks' && req.method === 'DELETE') {
@@ -1766,6 +2054,7 @@ const server = http.createServer(async (req, res) => {
       if (idx >= 0) reg.projects[idx] = project; else reg.projects.push(project);
       saveProjects(reg);
       log('PROJECT saved: ' + project.id + ' kind=' + project.kind + ' cmd=' + (project.start_command || '—'));
+      notify('info', 'Project saved', project.name || project.id, 'project-saved-' + project.id);
       if (RUNTIME_MODE === 'render' && !process.env.ZEX_NO_RUNTIME) {
         if (project.kind === 'website') {
           stopProject(project.id, true);
@@ -1788,6 +2077,7 @@ const server = http.createServer(async (req, res) => {
       saveProjects(reg);
       storageCache.delete(id);
       log('PROJECT deleted: ' + id + ' (' + (before - reg.projects.length) + ')');
+      notify('warn', 'Project deleted', id, 'project-deleted-' + id);
       if (RUNTIME_MODE === 'render' && !process.env.ZEX_NO_RUNTIME) {
         const rr = runtimeEntry(id);
         rr.cancelled = true;
@@ -1860,6 +2150,29 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/render/services' && req.method === 'GET') {
       return json(res, 200, await renderServices());
     }
+    if (p === '/api/render/deploys' && req.method === 'GET') {
+      return json(res, 200, await renderDeploys());
+    }
+    if (p === '/api/render/deploy' && req.method === 'POST') {
+      const b = await readBody(req);
+      const body = { clearCache: b.clearCache === true ? 'clear' : 'do_not_clear' };
+      if (b.commitId) body.commitId = String(b.commitId).trim();
+      const r = await renderRequest('POST', '/services/' + encodeURIComponent(RENDER_SERVICE_ID) + '/deploys', body);
+      if (r.ok) {
+        state.deployPending = true;
+        saveState();
+        notify('info', 'Render deploy started', body.commitId ? body.commitId.slice(0, 8) : 'latest commit', 'render-deploy');
+      }
+      return json(res, r.ok ? 202 : 500, { ok: r.ok, deploy: r.data, error: r.error || null });
+    }
+    if (p === '/api/render/rollback' && req.method === 'POST') {
+      const b = await readBody(req);
+      const deployId = String(b.deployId || '').trim();
+      if (!deployId) return json(res, 400, { ok: false, error: 'deployId required' });
+      const r = await renderRequest('POST', '/services/' + encodeURIComponent(RENDER_SERVICE_ID) + '/rollback', { deployId });
+      if (r.ok) notify('warn', 'Render rollback started', deployId.slice(0, 20), 'render-rollback');
+      return json(res, r.ok ? 202 : 500, { ok: r.ok, deploy: r.data, error: r.error || null });
+    }
     return json(res, 404, { ok: false, error: 'not found' });
   } catch (e) {
     log('HTTP error ' + e.message);
@@ -1872,9 +2185,11 @@ function auth(req) {
   const h = req.headers.authorization || '';
   const m = h.match(/^Bearer (.+)$/);
   if (m) {
-    const exp = tokens.get(m[1]);
-    if (exp && exp >= Date.now()) ok = true;
-    else tokens.delete(m[1]);
+    const meta = tokens.get(m[1]);
+    if (meta && meta.exp >= Date.now()) {
+      ok = true;
+      meta.lastSeen = Date.now();
+    } else tokens.delete(m[1]);
   }
   const supplied = String(req.headers['x-api-key'] || '');
   if (!ok && supplied) {

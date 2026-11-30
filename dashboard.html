@@ -3,8 +3,9 @@
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#f4f8ff">
 <meta name="description" content="ZEX Cloud — simple hosting panel for websites, Telegram bots, Discord bots, APIs and workers.">
+<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="assets/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="assets/icon.svg"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-status-bar-style" content="default"><meta name="apple-mobile-web-app-title" content="ZEX Cloud">
 <title>Dashboard · ZEX Cloud</title>
-<link rel="stylesheet" href="assets/app.css?v=20261130c"><link rel="stylesheet" href="assets/light.css?v=20261130c"><link rel="stylesheet" href="assets/polish.css?v=20261130c">
+<link rel="stylesheet" href="assets/app.css?v=20261130d"><link rel="stylesheet" href="assets/light.css?v=20261130d"><link rel="stylesheet" href="assets/polish.css?v=20261130d">
 </head>
 <body data-initial-page="overview">
 <div class="app">
@@ -48,17 +49,21 @@
     <button class="top-icon mobile-menu" id="menuBtn">☰</button>
     <div class="crumb">Workspace <span style="color:var(--dim)">/</span> <b id="crumb">Overview</b></div>
     <div class="search"><span>⌕</span><input id="globalSearch" placeholder="Search projects…"><kbd>⌘ K</kbd></div>
-    <button class="top-icon" id="notifBtn" title="Notifications">♧</button>
+    <span class="refresh-state" id="refreshState">Live</span>
+    <button class="top-icon" id="refreshBtn" title="Refresh live data">⟳</button>
+    <button class="top-icon" id="notifBtn" title="Notifications">♧<span class="notif-badge" id="notifBadge" hidden>0</span></button>
     <button class="top-icon" id="helpBtn" title="Help">?</button>
   </header>
+  <div class="notif-panel" id="notifPanel" hidden></div>
   <div id="runtimeBanner" class="runtime-banner" hidden></div>
   <div class="content" id="content"></div>
 </main>
 </div>
 <div class="toast" id="toast"></div>
 <div class="modal-backdrop" id="modalBackdrop"><div class="modal" role="dialog" aria-modal="true"><h2 id="modalTitle">Create project</h2><p id="modalDesc">Configure a new project in your workspace.</p><div id="modalBody"></div><div class="modal-actions"><button class="btn ghost" id="modalCancel">Cancel</button><button class="btn primary" id="modalSave">Continue</button></div></div></div>
-<script src="assets/core.js?v=20261130c"></script>
-<script src="assets/views.js?v=20261130c"></script>
-<script src="assets/api.js?v=20261130c"></script>
-<script src="assets/app.js?v=20261130c"></script>
+<script src="assets/core.js?v=20261130d"></script>
+<script src="assets/views.js?v=20261130d"></script>
+<script src="assets/api.js?v=20261130d"></script>
+<script src="assets/enhance.js?v=20261130d"></script>
+<script src="assets/app.js?v=20261130d"></script>
 </body></html>
