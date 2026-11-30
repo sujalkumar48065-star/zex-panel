@@ -584,6 +584,7 @@ async function prepareHandoverTarget(rot) {
   const s = state.sessions[target];
   const w = workerStatus(target);
   if (w && !w.stale) {
+    state.workerCommands[target] = [];
     rot.phase = 'waiting';
     rot.readyAt = Date.now();
     saveState();
@@ -999,7 +1000,7 @@ async function tick(force) {
       return;
     }
     const stopAt = s.stopAt || (s.startedAt + K.sessionMaxMs);
-    if (stopAt > now && stopAt - now <= HANDOVER_LEAD_MS) {
+    if (isSessionRunning(cur) && stopAt > now && stopAt - now <= HANDOVER_LEAD_MS) {
       const rr = requestRotation('scheduled-warm-handover', other);
       if (rr.ok) {
         scheduleFastTick();
