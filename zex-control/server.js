@@ -53,6 +53,8 @@ const runtime = new Map();
 const storageCache = new Map();
 const workerLogs = { a: [], b: [] };
 const workerProjectLogs = new Map();
+const workerProjectLogState = new Map();
+const workerFileResults = new Map();
 let workerLastSave = 0;
 const CLOCK_TICKS = 100;
 const PANEL_PASSWORD = process.env.ZEX_PANEL_PASSWORD || cfg.password;
@@ -535,10 +537,10 @@ function slotStop(slot) {
 function kernelStatusRunning(status) {
   return ['RUNNING', 'QUEUED', 'PENDING'].includes(String(status || '').toUpperCase());
 }
-function queueWorkerAction(slot, id, action, persist) {
+function queueWorkerAction(slot, id, action, persist, extra) {
   const s = SLOTS.includes(slot) ? slot : (state.active || 'a');
   state.workerCommands[s] = state.workerCommands[s] || [];
-  state.workerCommands[s].push({ id: String(id || ''), action: String(action || ''), at: Date.now() });
+  state.workerCommands[s].push(Object.assign({ id: String(id || ''), action: String(action || ''), at: Date.now() }, extra || {}));
   if (state.workerCommands[s].length > 100) state.workerCommands[s] = state.workerCommands[s].slice(-100);
   if (persist !== false) saveState();
   return { ok: true, slot: s, id, action };
@@ -1622,6 +1624,54 @@ function workerStatus(slot) {
   const ageMs = Math.max(0, Date.now() - Number(w.receivedAt || 0));
   return Object.assign({}, w, { ageMs, stale: ageMs > 150000 });
 }
+function activeWorkerSlot() {
+  const slot = state.active || 'a';
+  const w = workerStatus(slot);
+  return w && !w.stale ? slot : null;
+}
+function registryProjectEntries(project, rel) {
+  const clean = String(rel || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/+/g, '/');
+  const prefix = clean ? clean + '/' : '';
+  const seen = new Map();
+  for (const [rawName, content] of Object.entries(project.files || {})) {
+    const name = String(rawName).replace(/\\/g, '/').replace(/^\/+/, '');
+    if (prefix && !name.startsWith(prefix)) continue;
+    const rest = prefix ? name.slice(prefix.length) : name;
+    if (!rest) continue;
+    const slash = rest.indexOf('/');
+    const base = slash >= 0 ? rest.slice(0, slash) : rest;
+    if (!base) continue;
+    const full = prefix ? prefix + base : base;
+    if (slash >= 0) {
+      seen.set('d:' + full, { name: base, path: full, dir: true, size: 0, mtime: null, type: 'dir', uploaded: true });
+    } else if (!seen.has('d:' + full)) {
+      seen.set('f:' + full, {
+        name: base, path: full, dir: false, size: contentBuffer(content).length, mtime: null,
+        type: path.extname(base).replace('.', '').toLowerCase() || 'file', uploaded: true,
+      });
+    }
+  }
+  const entries = [...seen.values()].sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : (a.dir ? -1 : 1)));
+  return { ok: true, id: project.id, path: clean, entries, truncated: false, source: 'registry' };
+}
+let fileRequestSeq = 0;
+async function requestWorkerFile(action, id, filePath) {
+  const slot = activeWorkerSlot();
+  if (!slot) return { ok: false, offline: true, error: 'Active session worker is not connected' };
+  const requestId = 'fr' + (++fileRequestSeq) + crypto.randomBytes(4).toString('hex');
+  queueWorkerAction(slot, id, action, false, { requestId, path: String(filePath || '') });
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < 15000) {
+    const result = workerFileResults.get(requestId);
+    if (result) {
+      workerFileResults.delete(requestId);
+      return result;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  workerFileResults.delete(requestId);
+  return { ok: false, timeout: true, error: 'Worker did not answer the file request in time' };
+}
 function workerSummary() {
   const sessions = {};
   for (const slot of SLOTS) {
@@ -1669,8 +1719,32 @@ function ingestWorkerReport(body, slot) {
     if (!id) return null;
     const logs = Array.isArray(p.logs) ? p.logs.slice(-120).map((l) => String(l == null ? '' : l).slice(0, 1200)) : [];
     if (logs.length) {
-      const prev = workerProjectLogs.get(id) || [];
-      workerProjectLogs.set(id, prev.concat(logs).slice(-600));
+      const key = slot + ':' + id;
+      const prevState = workerProjectLogState.get(key);
+      const seq = numOrNull(p.logSeq);
+      const boot = String((body.session && body.session.startedAt) || body.bootId || '');
+      const oldLogs = workerProjectLogs.get(id) || [];
+      const prevRaw = (prevState && prevState.boot === boot && Array.isArray(prevState.raw)) ? prevState.raw : [];
+      let fresh = [];
+      if (!prevState || prevState.boot !== boot) fresh = logs;
+      else if (seq != null && seq > prevState.seq) fresh = logs.slice(-Math.min(logs.length, seq - prevState.seq));
+      else if (seq == null) {
+        let overlap = 0;
+        const max = Math.min(prevRaw.length, logs.length);
+        for (let k = max; k >= 1; k--) {
+          if (prevRaw.slice(-k).join('\n') === logs.slice(0, k).join('\n')) { overlap = k; break; }
+        }
+        fresh = logs.slice(overlap);
+      }
+      if (fresh.length) {
+        const stamp = '[' + new Date().toISOString() + '] ';
+        workerProjectLogs.set(id, oldLogs.concat(fresh.map((l) => stamp + String(l).slice(0, 1190))).slice(-1000));
+      }
+      workerProjectLogState.set(key, {
+        boot,
+        raw: logs.slice(-200),
+        seq: seq == null ? (prevState && prevState.boot === boot ? prevState.seq : 0) : Math.max(seq, prevState && prevState.boot === boot ? prevState.seq : 0),
+      });
     }
     return {
       id, name: String(p.name || id).slice(0, 120), kind: KINDS.includes(p.kind) ? p.kind : 'worker',
@@ -1686,6 +1760,15 @@ function ingestWorkerReport(body, slot) {
   }).filter(Boolean);
   const logs = Array.isArray(body.logs) ? body.logs.slice(-300).map((l) => String(l == null ? '' : l).slice(0, 2000)) : [];
   if (logs.length) workerLogs[slot] = workerLogs[slot].concat(logs).slice(-800);
+  const fileResults = Array.isArray(body.fileResults) ? body.fileResults.slice(-50) : [];
+  for (const item of fileResults) {
+    if (!item || !item.requestId) continue;
+    workerFileResults.set(String(item.requestId), Object.assign({}, item, { receivedAt: Date.now() }));
+  }
+  if (workerFileResults.size > 100) {
+    const keys = [...workerFileResults.keys()].slice(0, workerFileResults.size - 100);
+    keys.forEach((k) => workerFileResults.delete(k));
+  }
   const stored = {
     slot, role: String(body.role || 'active').slice(0, 30), receivedAt: Date.now(),
     session: sanitizeWorkerSession(body.session), system: sanitizeWorkerSystem(body.system),
@@ -2022,7 +2105,8 @@ const server = http.createServer(async (req, res) => {
       const id = String(b.id || '').trim();
       const action = String(b.action || '').trim().toLowerCase();
       if (!id) return json(res, 400, { ok: false, error: 'id required' });
-      if (!['start', 'stop', 'restart', 'kill', 'sync', 'shutdown', 'go'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
+      if (!['start', 'stop', 'restart', 'kill', 'sync', 'shutdown', 'go', 'clearlogs', 'stdin'].includes(action)) return json(res, 400, { ok: false, error: 'invalid action' });
+      if (action === 'stdin' && !String(b.data || '').trim()) return json(res, 400, { ok: false, error: 'data required' });
       const slot = ['a', 'b'].includes(String(b.slot || '').toLowerCase()) ? String(b.slot).toLowerCase() : (state.active || 'a');
       if (id !== '__worker__' && id !== '__bundle__') {
         const reg = loadProjects();
@@ -2032,7 +2116,7 @@ const server = http.createServer(async (req, res) => {
         if (['stop', 'kill'].includes(action)) project.auto_start = false;
         saveProjects(reg);
       }
-      queueWorkerAction(slot, id, action);
+      queueWorkerAction(slot, id, action, true, action === 'stdin' ? { data: String(b.data || '').slice(0, 4000) } : null);
       log('WORKER command slot=' + slot.toUpperCase() + ' id=' + id + ' action=' + action);
       return json(res, 200, { ok: true, slot, id, action, immediate: true });
     }
@@ -2265,6 +2349,65 @@ const server = http.createServer(async (req, res) => {
       saveState();
       return json(res, 200, { ok: true, webhooks: state.webhooks });
     }
+    if (p === '/api/projects/files' && req.method === 'GET') {
+      const id = String(url.searchParams.get('id') || '').trim();
+      const rel = String(url.searchParams.get('path') || '');
+      if (!id) return json(res, 400, { ok: false, error: 'id required' });
+      const project = (loadProjects().projects || []).find((x) => x.id === id);
+      if (!project) return json(res, 404, { ok: false, error: 'project not found' });
+      if (project.kind === 'website') return json(res, 200, registryProjectEntries(project, rel));
+      const live = await requestWorkerFile('files', id, rel);
+      if (live.ok) {
+        const uploaded = new Set(Object.keys(project.files || {}));
+        (live.entries || []).forEach((row) => { row.uploaded = !row.dir && uploaded.has(row.path); });
+        return json(res, 200, Object.assign({ source: 'kaggle' }, live));
+      }
+      if (live.offline || live.timeout) {
+        const fallback = registryProjectEntries(project, rel);
+        fallback.warning = live.error;
+        return json(res, 200, fallback);
+      }
+      return json(res, 404, { ok: false, error: live.error || 'directory not found', path: rel });
+    }
+    if (p === '/api/projects/file' && req.method === 'GET') {
+      const id = String(url.searchParams.get('id') || '').trim();
+      const rel = String(url.searchParams.get('path') || '');
+      if (!id || !rel) return json(res, 400, { ok: false, error: 'id and path required' });
+      const project = (loadProjects().projects || []).find((x) => x.id === id);
+      if (!project) return json(res, 404, { ok: false, error: 'project not found' });
+      if (project.kind === 'website') {
+        const content = (project.files || {})[rel] || (project.files || {})[String(rel).replace(/^\/+/, '')];
+        if (content === undefined) return json(res, 404, { ok: false, error: 'file not found' });
+        const buf = contentBuffer(content);
+        return json(res, 200, { ok: true, id, path: rel, name: path.basename(rel), size: buf.length, encoding: 'base64', data: buf.toString('base64'), source: 'registry' });
+      }
+      const live = await requestWorkerFile('readfile', id, rel);
+      if (!live.ok) return json(res, live.offline ? 503 : 404, { ok: false, error: live.error || 'file not found', path: rel });
+      return json(res, 200, Object.assign({ source: 'kaggle' }, live));
+    }
+    if (p === '/api/projects/logs/clear' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '').trim();
+      if (!id) return json(res, 400, { ok: false, error: 'id required' });
+      const project = (loadProjects().projects || []).find((x) => x.id === id);
+      if (!project) return json(res, 404, { ok: false, error: 'project not found' });
+      workerProjectLogs.delete(id);
+      for (const slot of SLOTS) workerProjectLogState.delete(slot + ':' + id);
+      if (activeWorkerSlot()) queueWorkerAction(state.active || 'a', id, 'clearlogs', false);
+      return json(res, 200, { ok: true, id, cleared: true });
+    }
+    if (p === '/api/projects/stdin' && req.method === 'POST') {
+      const b = await readBody(req);
+      const id = String(b.id || '').trim();
+      const data = String(b.data == null ? '' : b.data).slice(0, 4000);
+      if (!id || !data.trim()) return json(res, 400, { ok: false, error: 'id and data required' });
+      const project = (loadProjects().projects || []).find((x) => x.id === id);
+      if (!project) return json(res, 404, { ok: false, error: 'project not found' });
+      const slot = activeWorkerSlot();
+      if (!slot) return json(res, 503, { ok: false, error: 'Active session worker is not connected' });
+      queueWorkerAction(slot, id, 'stdin', false, { data });
+      return json(res, 202, { ok: true, id, queued: true, immediate: true });
+    }
     if (p === '/api/projects' && req.method === 'GET') {
       return json(res, 200, Object.assign({ ok: true }, loadProjects()));
     }
@@ -2275,6 +2418,7 @@ const server = http.createServer(async (req, res) => {
       if (err) return json(res, 400, { ok: false, error: err });
       const reg = loadProjects();
       const idx = reg.projects.findIndex((x) => x.id === project.id);
+      if (idx < 0 && project.kind !== 'website') project.auto_start = false;
       if (idx >= 0) reg.projects[idx] = project; else reg.projects.push(project);
       saveProjects(reg);
       log('PROJECT saved: ' + project.id + ' kind=' + project.kind + ' cmd=' + (project.start_command || '—'));

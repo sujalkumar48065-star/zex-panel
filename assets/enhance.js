@@ -3,6 +3,11 @@ let projectSort='name';
 let projectLogLines=[];
 let projectLogFilter='';
 let projectLogTimer=null;
+let projectFilesPath='';
+let projectFilesSeq=0;
+let filesPagePath='';
+let filesPageSeq=0;
+let filesPageId='';
 let notifPanelOpen=false;
 window.zexPanelAt=window.zexPanelAt||0;
 
@@ -86,19 +91,49 @@ function projectsPage(){
 function projectConsoleHtml(p){
   const r=runtimeMap[p.id]||{};const m=metricsMap[p.id]||{};
   const status=p.kind==='website'?'static':(r.status||m.status||'stopped');
-  const stats=p.kind==='website'?'':`<div class="project-console-stats"><div><small>Status</small><b>${runtimeBadge({status})}</b></div><div><small>CPU</small><b>${m.cpuPercent!=null?fmtPct(m.cpuPercent):'—'}</b></div><div><small>RAM</small><b>${m.memoryMb!=null?m.memoryMb+' MB':'—'}</b></div><div><small>Uptime</small><b>${m.uptimeMs?rtUptime(m.uptimeMs):'—'}</b></div><div><small>Restarts</small><b>${m.restarts||0}</b></div></div><div class="runtime-actions project-console-controls">${btn('Start','project-cmd:start:'+p.id,'btn primary')}${btn('Restart','project-cmd:restart:'+p.id,'btn')}${btn('Stop','project-cmd:stop:'+p.id,'btn ghost')}${btn('Kill process','project-cmd:kill:'+p.id,'btn danger')}</div>`;
-  return `<section class="card panel"><div class="panel-title"><h3>Console & logs</h3><span id="projectConsoleStatus">LIVE</span></div>${stats}<div class="project-toolbar log-toolbar"><div class="search inline-search"><span>⌕</span><input id="projectLogSearch" placeholder="Filter log lines…" value="${zpEsc(projectLogFilter)}"></div><select id="projectLogLimit" class="select"><option value="100">100 lines</option><option value="300" selected>300 lines</option><option value="800">800 lines</option></select><label class="check-inline"><input id="projectLogAuto" type="checkbox"> Auto-refresh</label></div><div class="logs project-console" id="projectConsoleLogs" style="max-height:440px;overflow:auto">Loading…</div><div class="runtime-actions" style="margin-top:14px">${btn('Refresh logs','project-console-refresh','btn')}${btn('Copy logs','project-copy-logs','btn ghost')}${btn('Download logs','project-download-logs','btn ghost')}</div><p class="key-note">Live output from this service only. Start, stop, restart and kill apply to the active Kaggle session immediately.</p></section>`;
+  const stats=p.kind==='website'?'':`<div class="project-console-stats"><div><small>Status</small><b>${runtimeBadge({status})}</b></div><div><small>PID</small><b>${r.pid||'—'}</b></div><div><small>CPU</small><b>${m.cpuPercent!=null?fmtPct(m.cpuPercent):'—'}</b></div><div><small>RAM</small><b>${m.memoryMb!=null?m.memoryMb+' MB':'—'}</b></div><div><small>Uptime</small><b>${m.uptimeMs?rtUptime(m.uptimeMs):'—'}</b></div><div><small>Restarts</small><b>${m.restarts||0}</b></div></div><div class="runtime-actions project-console-controls">${btn('Start','project-cmd:start:'+p.id,'btn primary')}${btn('Restart','project-cmd:restart:'+p.id,'btn')}${btn('Stop','project-cmd:stop:'+p.id,'btn ghost')}${btn('Kill process','project-cmd:kill:'+p.id,'btn danger')}</div>${r.error?`<div class="alert-row warn" style="margin-top:10px"><span class="alert-dot"></span><div><b>Latest error</b><small>${zpEsc(r.error)}</small></div></div>`:''}`;
+  return `<section class="card panel"><div class="panel-title"><h3>Console & logs</h3><span id="projectConsoleStatus">LIVE</span></div>${stats}<div class="project-toolbar log-toolbar"><div class="search inline-search"><span>⌕</span><input id="projectLogSearch" placeholder="Filter log lines…" value="${zpEsc(projectLogFilter)}"></div><select id="projectLogLimit" class="select"><option value="100">100 lines</option><option value="300" selected>300 lines</option><option value="800">800 lines</option></select><label class="check-inline"><input id="projectLogAuto" type="checkbox"> Auto-refresh</label></div><div class="logs project-console" id="projectConsoleLogs" style="max-height:440px;overflow:auto">Loading…</div><div class="runtime-actions" style="margin-top:14px"><input id="projectStdinInput" class="input" style="flex:1;min-width:180px" placeholder="Send a line to this process stdin…" spellcheck="false">${btn('Send','project-console-send','btn primary')}${btn('Clear console','project-console-clear','btn ghost')}${btn('Refresh logs','project-console-refresh','btn')}${btn('Copy logs','project-copy-logs','btn ghost')}${btn('Download logs','project-download-logs','btn ghost')}</div><p class="key-note">Live stdout and stderr with timestamps. Writes to stdin only when the process is running. Start, stop, restart and kill apply to the active Kaggle session immediately.</p></section>`;
 }
 function renderProjectLogs(){
   const el=document.getElementById('projectConsoleLogs');if(!el)return;
+  const stick=el.scrollHeight-el.scrollTop-el.clientHeight<80;
   const q=(projectLogFilter||'').toLowerCase();
   const lines=(projectLogLines||[]).filter(l=>!q||String(l).toLowerCase().includes(q));
   el.innerHTML=lines.map(l=>'<div>'+zpEsc(l)+'</div>').join('')||(projectLogLines.length?'No lines match this filter.':'No logs yet. Output appears here after the worker reports.');
+  if(stick)el.scrollTop=el.scrollHeight;
+}
+function fileBreadcrumbHtml(path){
+  const parts=String(path||'').split('/').filter(Boolean);
+  let acc='';const bits=[`<button class="btn ghost" data-action="project-file-dir" data-path="">Root</button>`];
+  parts.forEach(part=>{acc=acc?acc+'/'+part:part;bits.push(`<span>/</span><button class="btn ghost" data-action="project-file-dir" data-path="${zpEsc(acc)}">${zpEsc(part)}</button>`)});
+  return `<div class="runtime-actions" style="align-items:center;gap:4px;flex-wrap:wrap">${bits.join('')}</div>`;
+}
+function renderProjectFilesView(d){
+  const body=document.getElementById('projectFilesBody');if(!body)return;
+  const entries=(d&&d.entries)||[];
+  const rows=entries.map(f=>{
+    const nameBtn=f.dir?`<button class="btn ghost" data-action="project-file-dir" data-path="${zpEsc(f.path)}">📁 ${zpEsc(f.name)}</button>`:`<span>${zpEsc(f.name)}</span>`;
+    const actions=f.dir?`<button class="btn ghost" data-action="project-file-dir" data-path="${zpEsc(f.path)}">Open</button>`:`<button class="btn ghost" data-action="project-file-download" data-file="${zpEsc(f.path)}">Download</button>${f.uploaded?`<button class="btn ghost" data-action="project-file-edit" data-file="${zpEsc(f.path)}">Edit</button><button class="btn danger" data-action="project-file-delete" data-file="${zpEsc(f.path)}">Delete</button>`:''}`;
+    return `<tr><td>${nameBtn}</td><td>${zpEsc(f.dir?'folder':(f.type||'file'))}</td><td>${f.dir?'—':fmtBytes(f.size||0)}</td><td>${f.mtime?enhAgo(f.mtime):'—'}</td><td><div class="runtime-actions">${actions}</div></td></tr>`;
+  }).join('');
+  const warning=d&&d.warning?`<div class="alert-row warn" style="margin-bottom:10px"><span class="alert-dot"></span><div><b>Showing registry files</b><small>${zpEsc(d.warning)}</small></div></div>`:'';
+  const source=d&&d.source?String(d.source):'kaggle';
+  body.innerHTML=`${warning}${rows?`<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Modified</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="empty">This folder is empty.</div>'}<p class="key-note">Source: ${zpEsc(source)} · files are read from the actual project directory in the active Kaggle session.${d&&d.truncated?' Listing truncated at 2,000 entries.':''}</p>`;
+  const crumb=document.getElementById('projectFilesBreadcrumb');if(crumb)crumb.innerHTML=fileBreadcrumbHtml(d&&d.path||'');
+  const up=document.getElementById('projectFilesUp');if(up)up.disabled=!(d&&d.path);
+}
+async function loadProjectFiles(path){
+  const id=selectedProjectId;const body=document.getElementById('projectFilesBody');
+  if(!id||!body)return;
+  const seq=++projectFilesSeq;
+  body.innerHTML='Loading files from the active session…';
+  try{const d=await zexApi('/api/projects/files?id='+encodeURIComponent(id)+'&path='+encodeURIComponent(path||''));if(seq!==projectFilesSeq)return;projectFilesPath=(d&&d.path)||'';renderProjectFilesView(d)}
+  catch(e){if(seq!==projectFilesSeq)return;body.innerHTML='<div class="alert-row warn"><span class="alert-dot"></span><div><b>Could not load files</b><small>'+zpEsc(e.message)+'</small></div></div>'}
 }
 function projectFilesHtml(p){
-  const files=Object.entries(p.files||{}).sort((a,b)=>a[0].localeCompare(b[0]));
-  const rows=files.length?files.map(([name,content])=>{const text=fileTextName(name);return `<tr><td>${zpEsc(name)}</td><td>${zpEsc(name.split('.').pop()||'file')}</td><td>${fmtBytes(contentSize(content))}</td><td><div class="runtime-actions">${text?`<button class="btn ghost" data-action="project-file-edit" data-file="${zpEsc(name)}">Edit</button>`:''}<button class="btn ghost" data-action="project-file-download" data-file="${zpEsc(name)}">Download</button><button class="btn danger" data-action="project-file-delete" data-file="${zpEsc(name)}">Delete</button></div></td></tr>`}).join(''):'';
-  return `<section class="card panel"><div class="panel-title"><h3>File manager</h3><span>${files.length} FILE(S)</span></div><div class="runtime-actions" style="margin-bottom:12px">${btn('Upload files','project-upload','btn primary')}${btn('New file','project-file-new','btn ghost')}</div><input type="file" id="projectFileInput" multiple style="display:none">${files.length?`<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Type</th><th>Size</th><th>Actions</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="empty">No files in this service yet.</div>'}<p class="key-note">Text files can be edited in place. Uploads and edits are applied to the active session immediately.</p></section>`;
+  projectFilesPath='';
+  setTimeout(()=>loadProjectFiles(''),0);
+  return `<section class="card panel"><div class="panel-title"><h3>File manager</h3><span>ACTUAL PROJECT DIRECTORY</span></div><div class="runtime-actions" style="margin-bottom:12px">${btn('Upload files','project-upload','btn primary')}${btn('New file','project-file-new','btn ghost')}<button class="btn ghost" id="projectFilesUp" data-action="project-file-up" disabled>↑ Up</button>${btn('Refresh','project-files-refresh','btn ghost')}<span id="projectFilesBreadcrumb">${fileBreadcrumbHtml('')}</span></div><input type="file" id="projectFileInput" multiple style="display:none"><div id="projectFilesBody">Loading…</div><p class="key-note">Lists every file in the real project folder, including runtime-generated files. Edits and deletes apply only to files uploaded through the panel.</p></section>`;
 }
 function projectSettingsHtml(p){
   const env=Object.keys(p.env||{});const url=siteUrl(p);
@@ -162,6 +197,33 @@ loadProjectConsole=async function(){
 };
 const enhBaseLoadProjects=loadProjects;
 loadProjects=async function(){await enhBaseLoadProjects();updateNotifBadge(panelStatus)};
+function filesPageBreadcrumb(path){
+  const parts=String(path||'').split('/').filter(Boolean);let acc='';const bits=[`<button class="btn ghost" data-action="fm-page-dir" data-path="">Root</button>`];
+  parts.forEach(part=>{acc=acc?acc+'/'+part:part;bits.push(`<span>/</span><button class="btn ghost" data-action="fm-page-dir" data-path="${zpEsc(acc)}">${zpEsc(part)}</button>`)});
+  return bits.join('');
+}
+async function renderFilesPage(p){
+  const table=document.getElementById('fmTable');if(!table)return;
+  const seq=++filesPageSeq;filesPageId=p.id;
+  table.innerHTML='Loading files from the active session…';
+  try{const d=await zexApi('/api/projects/files?id='+encodeURIComponent(p.id)+'&path='+encodeURIComponent(filesPagePath||''));if(seq!==filesPageSeq)return;filesPagePath=(d&&d.path)||'';
+    const rows=((d&&d.entries)||[]).map(f=>`<tr><td>${f.dir?`<button class="btn ghost" data-action="fm-page-dir" data-path="${zpEsc(f.path)}">📁 ${zpEsc(f.name)}</button>`:zpEsc(f.name)}</td><td>${zpEsc(f.dir?'folder':(f.type||'file'))}</td><td>${f.dir?'—':fmtBytes(f.size||0)}</td><td>${f.mtime?enhAgo(f.mtime):'—'}</td><td>${f.dir?'':`<button class="btn ghost" data-action="fm-page-download" data-path="${zpEsc(f.path)}">Download</button>`}</td></tr>`).join('');
+    const warn=d&&d.warning?`<div class="alert-row warn" style="margin-bottom:10px"><span class="alert-dot"></span><div><b>Showing registry files</b><small>${zpEsc(d.warning)}</small></div></div>`:'';
+    table.innerHTML=`${warn}<div class="runtime-actions" style="margin-bottom:10px;align-items:center;gap:4px;flex-wrap:wrap">${filesPageBreadcrumb(filesPagePath)}<button class="btn ghost" data-action="fm-page-up">↑ Up</button><button class="btn ghost" data-action="fm-page-refresh">Refresh</button></div>${rows?`<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Modified</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="empty">This folder is empty.</div>'}<p class="key-note">Actual project directory · source: ${zpEsc((d&&d.source)||'kaggle')}</p>`;
+  }catch(e){if(seq!==filesPageSeq)return;table.innerHTML='<div class="alert-row warn"><span class="alert-dot"></span><div><b>Could not load files</b><small>'+zpEsc(e.message)+'</small></div></div>'}
+}
+loadFiles=async function(){
+  if(!liveProjects.length){try{const d=await zexApi('/api/projects');liveProjects=d.projects||[];liveProjects.forEach(p=>zexProjectsMap[p.id]=p)}catch(e){toast(e.message)}}
+  fillFileSelect();const sel=document.getElementById('fmSelect');if(!sel)return;
+  const p=liveProjects.find(x=>x.id===sel.value)||liveProjects[0];
+  const title=document.getElementById('fmProjectName');const note=document.getElementById('fmNote');
+  if(!p){if(title)title.textContent='Project files';return}
+  if(filesPageId && filesPageId!==p.id) filesPagePath='';
+  sel.value=p.id;fmTargetId=p.id;
+  if(title)title.textContent='▱　/'+p.id;
+  if(note)note.textContent=p.kind==='website'?('Public URL: '+siteUrl(p)+' · uploads are live within 60 seconds.'):('Live in the active Kaggle session · actual project folder · '+(p.start_command||'auto-detect pending'));
+  await renderFilesPage(p);
+};
 
 overview=function(){
   return `${head('WORKSPACE / OVERVIEW','Automation overview','Live Kaggle runtime, handover countdown, alerts and worker health. Monitoring only — project controls live in Projects.',btn('⟳ Refresh','overview-refresh','btn ghost')+btn('View projects','projects','btn'))}
@@ -184,7 +246,16 @@ document.addEventListener('click',async e=>{
   if(act==='project-clear-search'){e.preventDefault();e.stopImmediatePropagation();projectQuery='';const s=document.getElementById('projectSearch');if(s)s.value='';refreshProjectPage();return}
   if(act.startsWith('project-duplicate:')){e.preventDefault();e.stopImmediatePropagation();const id=act.slice(18);const p=liveProjects.find(x=>x.id===id);if(!p)return;const base=slugify((p.name||p.id)+'-copy');let nid=base;let n=2;while(liveProjects.some(x=>x.id===nid))nid=base+'-'+(n++);const copy=Object.assign({},p,{id:nid,name:(p.name||p.id)+' copy',created_at:undefined,updated_at:undefined});try{await zexApi('/api/projects','POST',{project:copy});toast('Duplicated as '+nid);await loadProjects();refreshProjectPage()}catch(err){toast('Duplicate failed: '+err.message)}return}
   if(act.startsWith('project-rename:')){e.preventDefault();e.stopImmediatePropagation();const id=act.slice(15);const p=liveProjects.find(x=>x.id===id);if(!p)return;openModal('Rename project','Only the display name changes; the project ID stays the same.',`<div class="field"><label>Project name</label><input id="renameName" value="${zpEsc(p.name||p.id)}"></div>`,'Save name',async()=>{const name=((document.getElementById('renameName')||{}).value||'').trim();if(!name){toast('Enter a name');return false}const project=Object.assign({},p,{name});await zexApi('/api/projects','POST',{project});toast('Project renamed');await loadProjects();if(current==='project')loadProjectDetail();else refreshProjectPage()});return}
-  if(act.startsWith('project-cmd:')){e.preventDefault();e.stopImmediatePropagation();const parts=act.split(':');const cmd=parts[1];const id=parts.slice(2).join(':');const labels={start:'Starting',restart:'Restarting',stop:'Stopping',kill:'Killing'};if(!['start','restart','stop','kill'].includes(cmd))return;toast((labels[cmd]||'Updating')+' '+(id)+'…');try{await zexApi('/api/worker/command','POST',{id,action:cmd,slot:(panelStatus&&panelStatus.active)||'a'});setTimeout(()=>{loadProjectDetail();loadLiveRuntime()},1800);setTimeout(()=>{loadProjectDetail();loadLiveRuntime()},6500)}catch(err){toast('Action failed: '+err.message)}return}
+  if(act.startsWith('project-cmd:')){e.preventDefault();e.stopImmediatePropagation();const parts=act.split(':');const cmd=parts[1];const id=parts.slice(2).join(':');const labels={start:'Starting',restart:'Restarting',stop:'Stopping',kill:'Killing'};if(!['start','restart','stop','kill'].includes(cmd))return;const buttons=[...document.querySelectorAll('.project-console-controls button')];buttons.forEach(b=>{b.disabled=true});actEl.textContent=(labels[cmd]||'Updating')+'…';toast((labels[cmd]||'Updating')+' '+(id)+'…');try{await zexApi('/api/worker/command','POST',{id,action:cmd,slot:(panelStatus&&panelStatus.active)||'a'});setTimeout(()=>{loadProjectDetail();loadLiveRuntime()},1800);setTimeout(()=>{loadProjectDetail();loadLiveRuntime()},6500)}catch(err){buttons.forEach(b=>{b.disabled=false});toast('Action failed: '+err.message)}return}
+  if(act==='fm-page-dir'){e.preventDefault();e.stopImmediatePropagation();filesPagePath=actEl.dataset.path||'';const p=liveProjects.find(x=>x.id===filesPageId);if(p)await renderFilesPage(p);return}
+  if(act==='fm-page-up'){e.preventDefault();e.stopImmediatePropagation();const parts=String(filesPagePath||'').split('/').filter(Boolean);parts.pop();filesPagePath=parts.join('/');const p=liveProjects.find(x=>x.id===filesPageId);if(p)await renderFilesPage(p);return}
+  if(act==='fm-page-refresh'){e.preventDefault();e.stopImmediatePropagation();const p=liveProjects.find(x=>x.id===filesPageId);if(p)await renderFilesPage(p);toast('Files refreshed');return}
+  if(act==='fm-page-download'){e.preventDefault();e.stopImmediatePropagation();const path=actEl.dataset.path||'';toast('Downloading '+path+'…');try{const d=await zexApi('/api/projects/file?id='+encodeURIComponent(filesPageId)+'&path='+encodeURIComponent(path));const bin=atob(d.data||'');const bytes=new Uint8Array(bin.length);for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([bytes]));a.download=d.name||path.split('/').pop()||'file';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}catch(err){toast('Download failed: '+err.message)}return}
+  if(act==='project-console-clear'){e.preventDefault();e.stopImmediatePropagation();try{await zexApi('/api/projects/logs/clear','POST',{id:selectedProjectId});projectLogLines=[];renderProjectLogs();toast('Console cleared')}catch(err){toast('Clear failed: '+err.message)}return}
+  if(act==='project-console-send'){e.preventDefault();e.stopImmediatePropagation();const input=document.getElementById('projectStdinInput');const data=((input&&input.value)||'').trim();if(!data){toast('Enter a command to send');return}try{await zexApi('/api/projects/stdin','POST',{id:selectedProjectId,data});if(input)input.value='';toast('Sent to process stdin');setTimeout(()=>loadProjectConsole(),700)}catch(err){toast('Send failed: '+err.message)}return}
+  if(act==='project-file-dir'){e.preventDefault();e.stopImmediatePropagation();await loadProjectFiles(actEl.dataset.path||'');return}
+  if(act==='project-file-up'){e.preventDefault();e.stopImmediatePropagation();const parts=String(projectFilesPath||'').split('/').filter(Boolean);parts.pop();await loadProjectFiles(parts.join('/'));return}
+  if(act==='project-files-refresh'){e.preventDefault();e.stopImmediatePropagation();await loadProjectFiles(projectFilesPath);toast('Files refreshed');return}
   if(act==='project-file-new'){e.preventDefault();e.stopImmediatePropagation();const p=liveProjects.find(x=>x.id===selectedProjectId);if(!p)return;openModal('New file','Create a text file in this service.',`<div class="field"><label>File name</label><input id="newFileName" placeholder="src/main.py"></div><div class="field"><label>Content</label><textarea id="newFileContent" style="min-height:160px" spellcheck="false"></textarea></div>`,'Create file',async()=>{const name=((document.getElementById('newFileName')||{}).value||'').trim().replace(/^\/+/,'');if(!name){toast('Enter a file name');return false}const content=(document.getElementById('newFileContent')||{}).value||'';const project=Object.assign({},p,{files:Object.assign({},p.files||{},{[name]:content})});await zexApi('/api/projects','POST',{project});toast('File created');await loadProjectDetail()});return}
   if(act==='project-file-edit'){e.preventDefault();e.stopImmediatePropagation();const name=actEl.dataset.file;const p=liveProjects.find(x=>x.id===selectedProjectId);const content=p&&p.files?p.files[name]:null;if(content==null||typeof content==='object'){toast('Binary files cannot be edited');return}openModal('Edit file',name,`<div class="field"><label>Content</label><textarea id="editFileContent" style="min-height:320px;font-family:'DM Mono',monospace;font-size:12px" spellcheck="false">${zpEsc(content)}</textarea></div>`,'Save file',async()=>{const next=(document.getElementById('editFileContent')||{}).value||'';const project=Object.assign({},p,{files:Object.assign({},p.files||{},{[name]:next})});await zexApi('/api/projects','POST',{project});toast('File saved');await loadProjectDetail()});return}
   if(act==='project-save-env'){e.preventDefault();e.stopImmediatePropagation();const p=liveProjects.find(x=>x.id===selectedProjectId);if(!p)return;const txt=((document.getElementById('psEnv')||{}).value||'');const env={};txt.split(/\r?\n/).forEach(line=>{const m=line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/);if(m)env[m[1]]=m[2]});const project=Object.assign({},p,{env});try{await zexApi('/api/projects','POST',{project});toast('Environment saved');await loadProjectDetail()}catch(err){toast('Save failed: '+err.message)}return}
@@ -211,6 +282,9 @@ document.addEventListener('input',e=>{
   if(e.target.id==='projectSearch'){projectQuery=e.target.value||'';const list=document.getElementById('projectList');if(list)list.innerHTML=projectListHtml();const c=document.getElementById('projectListCount');if(c)c.textContent=liveProjects.filter(p=>projectCategory==='all'||p.kind===projectCategory).length+' project(s)';return}
   if(e.target.id==='projectLogSearch'){projectLogFilter=e.target.value||'';renderProjectLogs();return}
 });
+document.addEventListener('keydown',e=>{
+  if(e.target&&e.target.id==='projectStdinInput'&&e.key==='Enter'){e.preventDefault();const b=document.querySelector('[data-action="project-console-send"]');if(b)b.click()}
+},true);
 document.addEventListener('change',e=>{
   if(e.target.id==='projectSortSelect'){projectSort=e.target.value||'name';const list=document.getElementById('projectList');if(list)list.innerHTML=projectListHtml();return}
   if(e.target.id==='backupRestoreInput'&&e.target.files&&e.target.files[0]){const f=e.target.files[0];const reader=new FileReader();reader.onload=async()=>{let bundle;try{bundle=JSON.parse(String(reader.result||''))}catch(err){toast('Invalid JSON backup');return}if(!bundle||!Array.isArray(bundle.projects)){toast('This is not a ZEX project backup');return}openModal('Restore backup?','Replace all current projects with '+bundle.projects.length+' project(s) from this file.',`<div class="alert-row warn"><span class="alert-dot"></span><div><b>Current projects will be replaced</b><small>Download a backup first if you need to keep them.</small></div></div>`,'Restore',async()=>{try{const r=await zexApi('/api/backup/restore','POST',{bundle});toast('Restored '+(r.restored||0)+' project(s)');await loadProjects();await loadBackups()}catch(err){toast('Restore failed: '+err.message)}})};reader.readAsText(f);e.target.value='';return}

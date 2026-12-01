@@ -55,12 +55,14 @@ STATUS_PATH = os.environ.get("ZEX_STATUS_FILE", os.path.join(WORK_DIR, "zex_stat
 PORT = int(os.environ.get("PORT", "8080"))
 _stop = threading.Event()
 _procs = {}
+_procs_obj = {}
 _proc_lock = threading.Lock()
 _proc_started = {}
 _restarts = {}
 _control = {}
 _control_lock = threading.Lock()
 _project_logs = {}
+_project_log_seq = {}
 _project_meta = {}
 _project_cache = {}
 _project_sig = {}
@@ -69,6 +71,8 @@ _desired_running = set()
 _log_lines = []
 _cpu_prev = {}
 _sys_cpu_prev = None
+_file_results = {}
+_file_results_lock = threading.Lock()
 
 
 def _utc():
@@ -91,6 +95,7 @@ def _append_log(pid, line):
     text = str(line).rstrip("\r\n")
     if not text.strip():
         return
+    _project_log_seq[pid] = int(_project_log_seq.get(pid, 0)) + 1
     _project_logs.setdefault(pid, []).append(text)
     if len(_project_logs[pid]) > 400:
         del _project_logs[pid][:-400]
@@ -183,10 +188,21 @@ def _prepare_projects(bundle):
     return bundle.get("projects", [])
 
 
-def _write_project_files(project):
+def _write_project_files(project, old_files=None):
     pid = str(project.get("id", "")).strip()
     pdir = _safe_join(PROJECTS_DIR, pid)
     os.makedirs(pdir, exist_ok=True)
+    pdir_real = os.path.realpath(pdir)
+    keep = set((project.get("files") or {}).keys())
+    for rel in (old_files or set()):
+        if rel in keep:
+            continue
+        target = os.path.realpath(_safe_join(pdir, rel))
+        if target.startswith(pdir_real + os.sep) and os.path.isfile(target):
+            try:
+                os.remove(target)
+            except Exception:
+                pass
     code_bytes = 0
     for rel, b64 in (project.get("files") or {}).items():
         target = _safe_join(pdir, rel)
@@ -231,14 +247,114 @@ def _ensure_project_thread(pid, project):
     return thread
 
 
+def _terminate_project(pid, force=False):
+    with _proc_lock:
+        proc_pid = _procs.get(pid)
+    if not proc_pid:
+        return
+    _kill_tree(proc_pid, force=force)
+    if force:
+        return
+    def escalate():
+        with _proc_lock:
+            same = _procs.get(pid) == proc_pid
+        if same:
+            _kill_tree(proc_pid, force=True)
+    timer = threading.Timer(4.0, escalate)
+    timer.daemon = True
+    timer.start()
+
+
+def _send_stdin(pid, data):
+    with _proc_lock:
+        proc = _procs_obj.get(pid)
+    if not proc or proc.poll() is not None:
+        return False, "project is not running"
+    try:
+        proc.stdin.write(str(data).rstrip("\n") + "\n")
+        proc.stdin.flush()
+        return True, "sent"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _project_dir(pid):
+    pdir = os.path.realpath(_safe_join(PROJECTS_DIR, pid))
+    root = os.path.realpath(PROJECTS_DIR)
+    if pdir != root and not pdir.startswith(root + os.sep):
+        raise ValueError("invalid project directory")
+    return pdir
+
+
+def _project_target(pid, rel):
+    pdir = _project_dir(pid)
+    target = os.path.realpath(_safe_join(pdir, rel or ""))
+    if target != pdir and not target.startswith(pdir + os.sep):
+        raise ValueError("path outside project")
+    return pdir, target
+
+
+def _list_project_files(pid, rel):
+    request_path = str(rel or "").strip().lstrip("/")
+    try:
+        pdir, target = _project_target(pid, request_path)
+        if not os.path.isdir(target):
+            return {"ok": False, "error": "directory not found", "path": request_path, "entries": []}
+        entries = []
+        truncated = False
+        with os.scandir(target) as it:
+            for ent in it:
+                if len(entries) >= 2000:
+                    truncated = True
+                    break
+                try:
+                    st = ent.stat(follow_symlinks=False)
+                except Exception:
+                    continue
+                path_rel = os.path.relpath(ent.path, pdir).replace(os.sep, "/")
+                is_dir = ent.is_dir(follow_symlinks=False)
+                entries.append({
+                    "name": ent.name, "path": path_rel, "dir": is_dir,
+                    "size": 0 if is_dir else int(st.st_size),
+                    "mtime": int(st.st_mtime * 1000),
+                    "type": "dir" if is_dir else (os.path.splitext(ent.name)[1].lstrip(".").lower() or "file"),
+                })
+        entries.sort(key=lambda x: (not x["dir"], x["name"].lower()))
+        return {"ok": True, "id": pid, "path": request_path, "entries": entries, "truncated": truncated}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "path": request_path, "entries": []}
+
+
+def _read_project_file(pid, rel):
+    request_path = str(rel or "").strip().lstrip("/")
+    try:
+        pdir, target = _project_target(pid, request_path)
+        if not os.path.isfile(target):
+            return {"ok": False, "error": "file not found", "path": request_path}
+        size = os.path.getsize(target)
+        if size > 10 * 1024 * 1024:
+            return {"ok": False, "error": "file exceeds 10 MB download limit", "path": request_path}
+        with open(target, "rb") as fh:
+            data = base64.b64encode(fh.read()).decode("ascii")
+        return {
+            "ok": True, "id": pid, "path": request_path,
+            "name": os.path.basename(target), "size": size,
+            "mtime": int(os.path.getmtime(target) * 1000),
+            "encoding": "base64", "data": data,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "path": request_path}
+
+
+def _clear_project_logs(pid):
+    _project_logs[pid] = []
+
+
 def _stop_local_project(pid, remove=False):
     _desired_running.discard(pid)
     with _control_lock:
         _control[pid] = "kill" if remove else "stopped"
-    with _proc_lock:
-        proc_pid = _procs.get(pid)
-    if proc_pid:
-        _kill_tree(proc_pid)
+    _terminate_project(pid, force=remove)
     if remove:
         _project_meta.pop(pid, None)
         _project_cache.pop(pid, None)
@@ -261,9 +377,10 @@ def _apply_bundle(bundle):
         existed = pid in _project_sig
         sig = _project_signature(project)
         changed = _project_sig.get(pid) != sig
+        old_files = set(((_project_cache.get(pid) or {}).get("files") or {}).keys())
         _project_cache[pid] = project
         if changed:
-            _, code_bytes = _write_project_files(project)
+            _, code_bytes = _write_project_files(project, old_files)
             _project_sig[pid] = sig
             meta = dict(_project_meta.get(pid) or {})
             meta.update({
@@ -668,7 +785,8 @@ def _project_rows():
             "startedAt": int(started * 1000) if started else None,
             "uptimeMs": int((time.time() - started) * 1000) if started and alive else 0,
             "restarts": int(_restarts.get(pid, 0)), "error": meta.get("error"),
-            "command": meta.get("start_command") or "", "autoStart": bool(meta.get("enabled", True)),
+            "command": meta.get("start_command") or "", "autoStart": meta.get("auto_start", True) is not False,
+            "logSeq": int(_project_log_seq.get(pid, 0)),
             "logs": (_project_logs.get(pid) or [])[-120:],
         })
     return rows
@@ -687,7 +805,11 @@ def _report_once():
             "startAfterEpoch": START_AFTER_EPOCH, "stopAtEpoch": int(STOP_AT),
         },
         "logs": _log_lines[-250:],
+        "fileResults": [],
     }
+    with _file_results_lock:
+        if _file_results:
+            payload["fileResults"] = list(_file_results.values())
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         PANEL_URL.rstrip("/") + "/api/worker/report", data=data,
@@ -696,6 +818,10 @@ def _report_once():
     )
     with urllib.request.urlopen(req, timeout=12) as resp:
         resp.read()
+    if payload["fileResults"]:
+        with _file_results_lock:
+            for item in payload["fileResults"]:
+                _file_results.pop(str(item.get("requestId") or ""), None)
 
 
 def _report_loop():
@@ -733,9 +859,12 @@ def _run_project(project):
         with _control_lock:
             ctrl = _control.get(pid, "running")
         if ctrl in ("stopped", "kill"):
-            if ctrl == "kill" and pid not in _project_cache:
+            if pid not in _project_cache:
+                _project_meta.pop(pid, None)
                 return
             _project_meta.setdefault(pid, {})["status"] = "stopped"
+            if ctrl == "kill":
+                return
             _stop.wait(3)
             continue
         if ctrl == "restart":
@@ -751,31 +880,37 @@ def _run_project(project):
             _project_meta.setdefault(pid, {})["status"] = "starting"
             proc = subprocess.Popen(
                 command, shell=True, cwd=pdir, env=_project_env(project),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, start_new_session=True,
             )
             with _proc_lock:
                 _procs[pid] = proc.pid
+                _procs_obj[pid] = proc
                 _proc_started[proc.pid] = time.time()
                 _restarts[pid] = int(_restarts.get(pid, 0)) + 1
             _project_meta.setdefault(pid, {})["status"] = "running"
             _project_meta[pid]["error"] = None
-            _say("[zex] project {} started pid={} command={}".format(pid, proc.pid, command))
+            _append_log(pid, "[zex] started pid={} command={}".format(proc.pid, command))
             threading.Thread(target=_pump_output, args=(pid, proc), daemon=True).start()
             code = proc.wait()
             with _proc_lock:
                 _procs.pop(pid, None)
+                _procs_obj.pop(pid, None)
                 _proc_started.pop(proc.pid, None)
+            _append_log(pid, "[zex] process exited code={}".format(code))
             if _stop.is_set() or time.time() >= STOP_AT:
                 _project_meta.setdefault(pid, {})["status"] = "stopped"
                 break
             with _control_lock:
                 ctrl = _control.get(pid, "running")
             if ctrl in ("stopped", "kill"):
-                if ctrl == "kill" and pid not in _project_cache:
-                    return
                 _project_meta.setdefault(pid, {})["status"] = "stopped"
-                _say("[zex] project {} stopped by command".format(pid))
+                if ctrl == "kill":
+                    _append_log(pid, "[zex] process killed by command")
+                    if pid not in _project_cache:
+                        _project_meta.pop(pid, None)
+                    return
+                _append_log(pid, "[zex] process stopped by command")
                 _stop.wait(2)
                 continue
             if ctrl == "restart":
@@ -784,10 +919,12 @@ def _run_project(project):
                 _say("[zex] project {} restarting by command".format(pid))
                 continue
             _project_meta.setdefault(pid, {})["status"] = "restarting"
-            _say("[zex] project {} exited code={}; restarting in 10s".format(pid, code))
+            _project_meta[pid]["error"] = "process exited with code {}".format(code)
+            _append_log(pid, "[zex] restarting in 10s after exit code={}".format(code))
         except Exception as exc:
             _project_meta.setdefault(pid, {})["status"] = "error"
             _project_meta[pid]["error"] = str(exc)
+            _append_log(pid, "[zex] start failed: {}".format(exc))
             _say("[zex] project {} start failed: {}".format(pid, exc))
             traceback.print_exc()
         _stop.wait(10)
@@ -799,6 +936,7 @@ def _command_loop():
     url = PANEL_URL.rstrip("/") + "/api/worker/commands?slot=" + str(SLOT).lower()
     last_error = ""
     while not _stop.is_set():
+        processed = False
         try:
             req = urllib.request.Request(url, headers={"X-ZEX-Worker-Token": WORKER_TOKEN})
             with urllib.request.urlopen(req, timeout=12) as resp:
@@ -806,8 +944,9 @@ def _command_loop():
             for item in payload.get("commands") or []:
                 pid = str(item.get("id") or "").strip()
                 action = str(item.get("action") or "").strip().lower()
-                if not pid or action not in ("start", "stop", "restart", "kill", "sync", "shutdown", "go"):
+                if not pid or action not in ("start", "stop", "restart", "kill", "sync", "shutdown", "go", "clearlogs", "stdin", "files", "readfile"):
                     continue
+                processed = True
                 if action == "go":
                     _activate()
                     continue
@@ -817,7 +956,7 @@ def _command_loop():
                     with _proc_lock:
                         pids = list(_procs.values())
                     for proc_pid in pids:
-                        _kill_tree(proc_pid)
+                        _kill_tree(proc_pid, force=True)
                     return
                 if action == "sync":
                     try:
@@ -825,17 +964,43 @@ def _command_loop():
                     except Exception as exc:
                         _say("[zex] bundle sync failed: {}".format(exc))
                     continue
+                if action in ("files", "readfile"):
+                    request_id = str(item.get("requestId") or "").strip()
+                    if not request_id:
+                        continue
+                    if action == "files":
+                        result = _list_project_files(pid, item.get("path") or "")
+                    else:
+                        result = _read_project_file(pid, item.get("path") or "")
+                    result["requestId"] = request_id
+                    with _file_results_lock:
+                        _file_results[request_id] = result
+                        if len(_file_results) > 20:
+                            for key in list(_file_results.keys())[:-20]:
+                                _file_results.pop(key, None)
+                    continue
+                if action == "clearlogs":
+                    _clear_project_logs(pid)
+                    _say("[zex] console cleared for {}".format(pid))
+                    continue
+                if action == "stdin":
+                    ok, detail = _send_stdin(pid, item.get("data") or "")
+                    _say("[zex] stdin {} {}: {}".format("sent" if ok else "failed", pid, detail))
+                    continue
                 if action in ("start", "restart"):
                     _desired_running.add(pid)
                 if action in ("stop", "kill"):
                     _desired_running.discard(pid)
                 with _control_lock:
-                    _control[pid] = "running" if action == "start" else ("stopped" if action in ("stop", "kill") else "restart")
+                    if action == "start":
+                        _control[pid] = "running"
+                    elif action in ("stop", "kill"):
+                        _control[pid] = "kill" if action == "kill" else "stopped"
+                    else:
+                        _control[pid] = "restart"
                 if action in ("stop", "kill", "restart"):
-                    with _proc_lock:
-                        proc_pid = _procs.get(pid)
-                    if proc_pid:
-                        _kill_tree(proc_pid)
+                    _append_log(pid, "[zex] {} requested".format(action))
+                    _terminate_project(pid, force=(action == "kill"))
                 if action in ("start", "restart"):
                     project = _project_cache.get(pid)
                     if project:
@@ -847,7 +1012,12 @@ def _command_loop():
             if msg != last_error:
                 last_error = msg
                 _say("[zex] command poll failed: {}".format(msg))
-        _stop.wait(5)
+        if processed:
+            try:
+                _report_once()
+            except Exception:
+                pass
+        _stop.wait(3)
 
 
 def _pump_output(pid, proc):
@@ -963,12 +1133,13 @@ def _run_optional_workload():
         traceback.print_exc()
 
 
-def _kill_tree(pid):
+def _kill_tree(pid, force=False):
+    sig = signal.SIGKILL if force else signal.SIGTERM
     try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
+        os.killpg(os.getpgid(pid), sig)
     except Exception:
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, sig)
         except Exception:
             pass
 

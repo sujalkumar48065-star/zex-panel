@@ -1,14 +1,14 @@
-const ZEX_CACHE = 'zex-cloud-v20261130g';
+const ZEX_CACHE = 'zex-cloud-v20261130h';
 const SHELL = [
   '/dashboard.html',
-  '/assets/app.css?v=20261130g',
-  '/assets/light.css?v=20261130g',
-  '/assets/polish.css?v=20261130g',
-  '/assets/core.js?v=20261130g',
-  '/assets/views.js?v=20261130g',
-  '/assets/api.js?v=20261130g',
-  '/assets/enhance.js?v=20261130g',
-  '/assets/app.js?v=20261130g',
+  '/assets/app.css?v=20261130h',
+  '/assets/light.css?v=20261130h',
+  '/assets/polish.css?v=20261130h',
+  '/assets/core.js?v=20261130h',
+  '/assets/views.js?v=20261130h',
+  '/assets/api.js?v=20261130h',
+  '/assets/enhance.js?v=20261130h',
+  '/assets/app.js?v=20261130h',
   '/assets/icon.svg',
   '/manifest.webmanifest'
 ];
