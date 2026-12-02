@@ -265,7 +265,7 @@ DEFAULT_SETTINGS = {
         {"id": "kaggle", "name": "Kaggle", "kind": "kaggle", "enabled": True,
          "role": "primary", "vcpu": 4, "ram_gb": 16, "disk_gb": 20,
          "limit": "12 h session · renews itself",
-         "note": "4 vCPU / 16 GB RAM / 20 GB working disk · the workhorse"},
+         "note": "4 vCPU / 32 GB RAM / 20 GB working disk · the workhorse"},
         {"id": "lightning", "name": "Lightning", "kind": "studio", "enabled": False,
          "role": "backup", "vcpu": 4, "ram_gb": 16, "disk_gb": 100,
          "limit": "4 h x 6 studios · funnel primary",
@@ -5799,7 +5799,7 @@ def edge_snapshot_loop():
     time.sleep(90)
     while True:
         try:
-            if is_leader() and settings().get("edge_snapshot", True):
+            if is_leader() and settings().get("edge_snapshot", True) and settings().get("cf_url"):
                 out = edge_snapshot_push()
                 if not out.get("stored"):
                     log("edge snapshot: %s" % str(out)[:160], "WARN")
@@ -6346,6 +6346,20 @@ def probe_lane_once() -> dict:
             NODE["answered_at"] = int(time.time())
             lane_note_ok(c["id"])
             return {"lane": c["id"], "ok": True}
+    # Tunnel nodes do not appear on the poll channel. Probe the tunnel
+    # directly before declaring the fleet silent.
+    node_url = str((NODE or {}).get("url") or "")
+    if node_url and str((NODE or {}).get("mode") or "") != "poll":
+        headers = {"X-Node-Token": NODE_TOKEN} if NODE_TOKEN else {}
+        code = _probe(node_url.rstrip("/") + "/health", headers)
+        if 200 <= code < 400:
+            with UPTIME_LOCK:
+                UPTIME["lane"] = {"ok": True, "ms": 0, "at": int(time.time()),
+                                  "code": 200, "id": "tunnel"}
+                UPTIME_HIST.setdefault("lane", deque(maxlen=180)).append(
+                    (int(time.time()), 0, True))
+            NODE["answered_at"] = int(time.time())
+            return {"lane": "tunnel", "ok": True}
     with UPTIME_LOCK:
         UPTIME["lane"] = {"ok": False, "ms": 0, "at": int(time.time()),
                           "code": 0, "id": ""}

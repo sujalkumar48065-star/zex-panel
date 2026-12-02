@@ -1176,7 +1176,9 @@ async function tabFiles(body, rec) {
   body.querySelectorAll('[data-edit]').forEach((b) => b.onclick = async () => {
     const rel = join(b.dataset.edit);
     try {
-      const raw = await fetch(`/api/v1/projects/${encodeURIComponent(rec.id)}/files/raw?path=${encodeURIComponent(rel)}`, { credentials: 'same-origin' });
+      const saved = localStorage.getItem('nx_token');
+      const raw = await fetch(`/api/v1/projects/${encodeURIComponent(rec.id)}/files/raw?path=${encodeURIComponent(rel)}`,
+        { credentials: 'same-origin', headers: saved ? { Authorization: 'Bearer ' + saved } : {} });
       if (!raw.ok) throw new Error('cannot read');
       const text = await raw.text();
       const m = modal('Edit ' + rel, `<textarea id="edBody" rows="16" class="mono">${esc(text)}</textarea>`,
@@ -1462,6 +1464,10 @@ async function viewFiles(host) {
     openProject(S.project).then(() => { S.drawerTab = 'files'; renderDrawer(); });
   };
   host.querySelector('#nodeBrowse').onclick = () => nodeBrowser('');
+  if (host.querySelector('#fmProject')?.options.length) {
+    const open = host.querySelector('#fmOpen');
+    setTimeout(() => open && open.click(), 30);
+  }
 }
 
 async function nodeBrowser(path) {
