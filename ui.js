@@ -2629,7 +2629,7 @@ async function viewDocs(host) {
       <span class="hint">${bytes(d.bytes)} · panel v${esc(d.panel || '')}</span>
       <span class="spacer" style="flex:1"></span>
       <button class="btn sm" id="mdCopy">Copy markdown</button>
-      <a class="btn sm ghost" href="/api/v1/docs/raw" download="nexora-docs.md">Download</a>
+      <a class="btn sm ghost" href="/api/v1/docs/raw" download="runway-docs.md">Download</a>
     </div><div class="card-b">
       <p class="sub" style="margin:0">Every route, runtime, limit and failure mode on this
         deployment. It is the same text an agent reads — hand it over and a local model can
@@ -2644,7 +2644,7 @@ async function viewDocs(host) {
       <span class="hint">one key, no session</span></div><div class="card-b">
       <pre id="agentSnip" style="margin:0"># 1. mint a master key (once, from API &amp; keys, or here)
 curl -s -H "Authorization: Bearer $NEXORA_KEY" \\
-  ${origin}/api/v1/docs/raw -o nexora-docs.md
+  ${origin}/api/v1/docs/raw -o runway-docs.md
 
 # 2. every call after that is the same header
 curl -s -H "Authorization: Bearer $NEXORA_KEY" \\
@@ -3450,7 +3450,7 @@ async function viewProxies(host) {
 
 async function viewBots(host) {
   const data = await api('/bots');
-  const bots = data.bots || [];
+  const bots = (data.bots || []).filter((b) => b.runtime !== 'external');
   const running = bots.filter((b) => b.status === 'RUNNING');
   const auto = bots.filter((b) => b.autorestart);
   const restarts = bots.reduce((a, b) => a + (b.restarts_1h || 0), 0);

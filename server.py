@@ -103,7 +103,7 @@ PANEL_TOKEN = os.environ.get("PANEL_TOKEN", "")
 SELF_URL = os.environ.get("SELF_URL") or os.environ.get("RENDER_EXTERNAL_URL", "")
 
 RENDER_SERVICES = {
-    "nexora-cloud": "YOUR_SERVICE_ID",
+    "nexora-cloud": os.environ.get("RENDER_SERVICE_ID") or "YOUR_SERVICE_ID",
 }
 
 START = time.time()
@@ -3838,6 +3838,62 @@ def node_poll_call(rest: str, method: str, body, timeout: int, node_id: str = ""
                  "tried": tried}
 
 
+_NODE_FACTS = {"at": 0.0, "data": {}}
+_NODE_FACTS_LOCK = threading.Lock()
+NODE_FACTS_CMD = (
+    "python3 -c 'import os,json,shutil;"
+    "d=shutil.disk_usage(\"/root/nexora-projects\");m={};"
+    "f=open(\"/proc/meminfo\");"
+    "[m.__setitem__(x.split(\":\")[0],int(x.split()[1])*1024) for x in f "
+    "if x.startswith((\"MemTotal:\",\"MemAvailable:\"))];"
+    "print(json.dumps({\"cores\":os.cpu_count() or 1,"
+    "\"load\":list(os.getloadavg()),\"mem_total\":m.get(\"MemTotal\",0),"
+    "\"mem_available\":m.get(\"MemAvailable\",0),"
+    "\"disk_total\":d.total,\"disk_free\":d.free}))'"
+)
+
+
+def node_health_enrich(code, data):
+    """Old node agents report only host/pid/uptime. Add the facts the panel
+    renders without forcing every node to be redeployed mid-session."""
+    if code != 200 or not isinstance(data, dict):
+        return code, data
+    if isinstance(data.get("projects"), dict) and data.get("cores"):
+        return code, data
+    try:
+        pc, proc = node_forward("/proc", timeout=8)
+        if pc == 200 and isinstance(proc, dict):
+            projects = proc.get("projects")
+            if isinstance(projects, dict):
+                data["projects"] = projects
+                data["project_count"] = len(projects)
+    except Exception:
+        pass
+    now = time.time()
+    with _NODE_FACTS_LOCK:
+        facts = dict(_NODE_FACTS["data"]) if now - _NODE_FACTS["at"] < 15 else {}
+    if not facts:
+        try:
+            sc, ex = node_forward("/exec", "POST",
+                                  {"cmd": NODE_FACTS_CMD, "timeout": 15},
+                                  timeout=25)
+            if sc == 200 and isinstance(ex, dict):
+                facts = json.loads(ex.get("out") or "{}")
+                if isinstance(facts, dict):
+                    with _NODE_FACTS_LOCK:
+                        _NODE_FACTS["at"] = now
+                        _NODE_FACTS["data"] = dict(facts)
+        except Exception:
+            facts = {}
+    for key in ("cores", "load", "mem_total", "mem_available",
+                "disk_total", "disk_free"):
+        if facts.get(key) is not None:
+            data[key] = facts[key]
+    data.setdefault("oversize", [])
+    data["uptime"] = data.get("uptime") or data.get("uptime_s") or 0
+    return code, data
+
+
 def node_forward(rest: str, method: str = "GET", body=None, timeout: int = 180,
                  node_id: str = ""):
     """Call the node agent. `rest` keeps its leading slash and query string.
@@ -7145,6 +7201,8 @@ class Handler(BaseHTTPRequestHandler):
                 q = urllib.parse.urlencode(keep)
             code, data = node_forward(rest + ("?" + q if q else ""),
                                       node_id=pin)
+            if rest == "/health":
+                code, data = node_health_enrich(code, data)
             return self._json(code, data)
         if path == "/api/v1/node/bootstrap":
             # A scheduled runner has no cookie and no secret — only the node

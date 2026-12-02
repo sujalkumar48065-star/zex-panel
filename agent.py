@@ -217,6 +217,34 @@ def shape(rec):
     return out
 
 
+def host_stats():
+    cores = os.cpu_count() or 1
+    try:
+        load = list(os.getloadavg())
+    except Exception:
+        load = [0.0, 0.0, 0.0]
+    mem_total = mem_available = 0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    mem_total = int(line.split()[1]) * 1024
+                elif line.startswith("MemAvailable:"):
+                    mem_available = int(line.split()[1]) * 1024
+                if mem_total and mem_available:
+                    break
+    except Exception:
+        pass
+    try:
+        disk = shutil.disk_usage(ROOT)
+        disk_total, disk_free = disk.total, disk.free
+    except Exception:
+        disk_total = disk_free = 0
+    return {"cores": cores, "load": load, "mem_total": mem_total,
+            "mem_available": mem_available, "disk_total": disk_total,
+            "disk_free": disk_free, "persist_bytes": 0}
+
+
 def proc_all():
     rows = {}
     for rec in (MGR.list() if MGR else []):
@@ -384,11 +412,14 @@ class Handler(BaseHTTPRequestHandler):
         path, q = self._parts()
         try:
             if path in ("/health", "/status"):
-                return self._json(200, {
-                    "ok": True, "host": socket.gethostname(), "pid": os.getpid(),
-                    "uptime_s": int(time.time() - STARTED), "root": ROOT,
-                    "projects": len(proc_all()["projects"]),
-                    "python": sys.version.split()[0]})
+                procs = proc_all()["projects"]
+                data = {"ok": True, "host": socket.gethostname(), "pid": os.getpid(),
+                        "uptime": int(time.time() - STARTED),
+                        "uptime_s": int(time.time() - STARTED), "root": ROOT,
+                        "projects": procs, "project_count": len(procs),
+                        "python": sys.version.split()[0], "oversize": []}
+                data.update(host_stats())
+                return self._json(200, data)
             if path == "/pythons":
                 return self._json(200, pythons())
             if path == "/proc":
