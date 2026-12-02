@@ -118,6 +118,8 @@ agent_env.update({
     "AGENT_TOKEN": NODE_TOKEN, "AGENT_PORT": "8080",
     "AGENT_ROOT": "/root/nexora-projects",
     "AGENT_REPO": f"https://github.com/{REPO}.git",
+    "GH_REPO": REPO,
+    "NODE_ROOT": "/root/knode",
     "GH_PAT": GH_PAT,
     # The workspace branch carries projects marked autostart, and the supervisor
     # launches them on its first tick. A Telegram music bot streaming through
