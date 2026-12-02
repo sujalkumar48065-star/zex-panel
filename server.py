@@ -6677,6 +6677,11 @@ def status_page() -> str:
 </div></body></html>"""
 
 
+SW_JS = "const CACHE_PREFIXES = ['nexora', 'runway', 'zex'];\nself.addEventListener('install', () => self.skipWaiting());\nself.addEventListener('activate', (event) => {\n  event.waitUntil((async () => {\n    try {\n      const keys = await caches.keys();\n      await Promise.all(keys.filter((key) => CACHE_PREFIXES.some((p) => key.toLowerCase().includes(p))).map((key) => caches.delete(key)));\n      await self.registration.unregister();\n      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });\n      clients.forEach((client) => client.navigate(client.url));\n    } catch (e) {}\n  })());\n});"
+
+RESET_HTML = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Reset Run Way</title>\n<style>body{background:#0b0d12;color:#e8ecf7;font:16px system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}main{text-align:center;padding:24px}h1{font-size:22px;margin:0 0 10px}p{color:#9aa7c2;margin:0 0 18px}a,button{background:#4f7cff;color:#fff;border:0;border-radius:10px;padding:12px 18px;font:inherit;text-decoration:none;cursor:pointer}</style>\n<main><h1>𝐑ᴜɴ 𝐖ᴀʏ</h1><p id="s">Clearing old panel cache…</p><a href="/">Open panel</a></main>\n<script>(async()=>{try{if(\'serviceWorker\'in navigator){const rs=await navigator.serviceWorker.getRegistrations();await Promise.all(rs.map(r=>r.unregister()));}if(window.caches){const ks=await caches.keys();await Promise.all(ks.map(k=>caches.delete(k)));}if(window.localStorage)localStorage.clear();if(window.sessionStorage)sessionStorage.clear();document.getElementById(\'s\').textContent=\'Cache cleared. Opening fresh panel…\';setTimeout(()=>location.replace(\'/\'),700);}catch(e){document.getElementById(\'s\').textContent=\'Tap Open panel\';}})();</script>'
+
+
 def maintenance_page() -> str:
     return """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -6987,6 +6992,16 @@ class Handler(BaseHTTPRequestHandler):
             REQS["get"] += 1
             REQS["last"] = time.time()
         path = urllib.parse.urlparse(self.path).path
+
+        if path == "/sw.js":
+            return self._send(200, SW_JS.encode("utf-8"),
+                              "application/javascript; charset=utf-8",
+                              {"Cache-Control": "no-store",
+                               "Service-Worker-Allowed": "/"})
+        if path in ("/reset", "/reset.html"):
+            return self._send(200, RESET_HTML.encode("utf-8"),
+                              "text/html; charset=utf-8",
+                              {"Cache-Control": "no-store"})
 
         if not self._origin_ok(path):
             return self._json(403, {"error": "origin token required"})
