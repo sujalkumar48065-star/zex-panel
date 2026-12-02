@@ -2643,11 +2643,11 @@ async function viewDocs(host) {
     <div class="card"><div class="card-h"><h3>For a local agent</h3>
       <span class="hint">one key, no session</span></div><div class="card-b">
       <pre id="agentSnip" style="margin:0"># 1. mint a master key (once, from API &amp; keys, or here)
-curl -s -H "Authorization: Bearer $NEXORA_KEY" \\
+curl -s -H "Authorization: Bearer $RUNWAY_KEY" \\
   ${origin}/api/v1/docs/raw -o runway-docs.md
 
 # 2. every call after that is the same header
-curl -s -H "Authorization: Bearer $NEXORA_KEY" \\
+curl -s -H "Authorization: Bearer $RUNWAY_KEY" \\
   ${origin}/api/v1/projects</pre>
       <button class="btn sm" id="mdSnipCopy" style="margin-top:12px">Copy snippet</button>
     </div></div>

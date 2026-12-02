@@ -292,8 +292,8 @@ def processes(limit: int = 15) -> list:
 
 PROBE_TARGETS = [
     ("panel", "/api/v1/health"),
-    ("kaggle-api", "https://api.kaggle.com/v1/kernels.KernelsApiService/GetKernel"),
-    ("render-api", "https://api.render.com/v1/services"),
+    ("kaggle-api", "https://www.kaggle.com/"),
+    ("render-api", "https://status.render.com/api/v2/status.json"),
     ("github-api", "https://api.github.com/rate_limit"),
     ("ntfy", "https://ntfy.sh/"),
 ]
@@ -304,7 +304,7 @@ def _time_url(url: str, timeout: int = 12):
     code = 0
     try:
         req = urllib.request.Request(url, method="GET",
-                                     headers={"User-Agent": "nexora-probe/1.0"})
+                                     headers={"User-Agent": "runway-probe/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             r.read(2048)
             code = r.status

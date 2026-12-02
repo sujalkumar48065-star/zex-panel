@@ -1047,7 +1047,7 @@ def bot_rows() -> list[dict]:
             "name": rec.get("name") or pid,
             "runtime": rec.get("runtime", "python"),
             "status": rec.get("status") or ("RUNNING" if alive else "STOPPED"),
-            "pid": proc.pid if proc else None,
+            "pid": proc.pid if proc else (rec.get("pid") or rec.get("os_pid")),
             "port": rec.get("port"),
             "uptime_s": rec.get("uptime_s", 0),
             "autorestart": bool(rec.get("autostart")),
@@ -3485,7 +3485,7 @@ def actions_keepalive(quiet_s: int = 420, gap_s: int = 900) -> dict:
     out["why"] = "dispatch %s" % res.get("dispatch")
     if out["dispatched"]:
         log("watchdog: %s lane silent %ss — dispatched a fresh runner" % (lane, quiet), "WARN")
-        notify("colab lane was gone — a fresh runner is starting", "nexora watchdog")
+        notify("colab lane was gone — a fresh runner is starting", "Run Way watchdog")
     else:
         log("watchdog: %s dispatch failed: %s" % (lane, str(res)[:160]), "WARN")
     return out
@@ -8762,6 +8762,17 @@ def watchdog_loop():
                     NODE["answered_at"] = int(time.time())
                     lane_note_ok(c["id"])
                     break
+            # Tunnel nodes do not appear on the poll channel. Ask the node
+            # directly before treating a live session as a zombie and pushing
+            # a replacement that Kaggle will refuse.
+            if not live_lane and node_base():
+                try:
+                    code, h = node_forward("/health", timeout=12)
+                    if code == 200 and isinstance(h, dict) and h.get("ok"):
+                        live_lane = "tunnel"
+                        NODE["answered_at"] = int(time.time())
+                except Exception:
+                    pass
             any_lane = bool(live_lane)
             answered = int(NODE.get("answered_at") or 0)
             stale_s = time.time() - answered if answered else 10 ** 9
@@ -8799,7 +8810,7 @@ def watchdog_loop():
                     if code != 200 or not (res or {}).get("versionNumber"):
                         log(f"watchdog: {ref} refused: {str(res)[:160]}", "WARN")
                     notify(f"node down ({state}) — {ref} pushed",
-                           "nexora watchdog", "high")
+                           "Run Way watchdog", "high")
             # GitHub is a free-tier clock, not a host. Its minutes cannot
             # carry a 24/7 lane and a scheduled six-hour job burns the whole
             # monthly allowance in a week, so the colab lane is on demand and
