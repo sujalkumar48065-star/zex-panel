@@ -1,11 +1,8 @@
-FROM node:20-bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip ca-certificates curl && rm -rf /var/lib/apt/lists/*
-RUN python3 -m pip install --no-cache-dir --break-system-packages --upgrade pip && \
-    python3 -m pip install --no-cache-dir --break-system-packages six requests tqdm python-slugify certifi urllib3 python-dateutil packaging psutil requests-toolbelt bleach protobuf kagglesdk kaggle && \
-    python3 -c "import kaggle, six; print('kaggle-ok')"
+FROM python:3.12-slim
 WORKDIR /app
-COPY . .
-ENV NODE_ENV=production
-ENV HOST=0.0.0.0
+ENV PYTHONUNBUFFERED=1 PORT=10000
+COPY . /app
 EXPOSE 10000
-CMD ["node", "zex-control/server.js"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
+  CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:10000/api/v1/health',timeout=4).status==200 else 1)"
+CMD ["python", "server.py"]
