@@ -52,6 +52,8 @@ const b64 = (str) => {
 
 async function api(path, opts = {}) {
   const init = { credentials: 'same-origin', headers: {}, ...opts };
+  const saved = localStorage.getItem('nx_token');
+  if (saved) init.headers.Authorization = 'Bearer ' + saved;
   if (init.body && typeof init.body !== 'string') {
     init.body = JSON.stringify(init.body);
     init.headers['Content-Type'] = 'application/json';
@@ -60,7 +62,7 @@ async function api(path, opts = {}) {
   let data = null;
   const text = await res.text();
   try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
-  if (res.status === 401 && !(data && data.totp)) { showGate(); throw new Error('signed out'); }
+  if (res.status === 401 && !(data && data.totp)) { localStorage.removeItem('nx_token'); showGate(); throw new Error('signed out'); }
   if (!res.ok) {
     const err = new Error((data && (data.error || data.message)) || ('HTTP ' + res.status));
     err.status = res.status; err.data = data;
@@ -2810,6 +2812,7 @@ async function uploadBlob(pid, path, file, kind) {
 
 async function logout() {
   try { await api('/auth/logout', { method: 'POST', body: {} }); } catch {}
+  localStorage.removeItem('nx_token');
   showGate();
 }
 
@@ -2830,6 +2833,10 @@ async function deviceLogin() {
       if (res.status === 401) localStorage.removeItem('nx_device');
       return false;
     }
+    try {
+      const detail = await res.clone().json();
+      if (detail && detail.session) localStorage.setItem('nx_token', detail.session);
+    } catch {}
     return true;
   } catch { return false; }
 }
@@ -2921,6 +2928,7 @@ $('#gateForm').addEventListener('submit', async (e) => {
     try {
       const detail = await res.clone().json();
       if (detail && detail.device) localStorage.setItem('nx_device', detail.device);
+      if (detail && detail.session) localStorage.setItem('nx_token', detail.session);
     } catch {}
     await boot();
   } catch (err) {

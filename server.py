@@ -6776,6 +6776,11 @@ class Handler(BaseHTTPRequestHandler):
                 return True
             # A wrong key falls through to the cookie: a browser that sends a
             # stale header should not be logged out of a live session.
+        elif auth.startswith("Bearer "):
+            # Cookie-blocked browsers keep a session token in localStorage and
+            # send it as a bearer header. HttpOnly cookies remain the default.
+            if session_valid(auth[7:].strip()):
+                return True
         raw = self.headers.get("Cookie", "")
         for part in raw.split(";"):
             k, _, v = part.strip().partition("=")
@@ -7956,7 +7961,7 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("remember", True):
                 device = device_mint(ua)
             return self._json(200, {"ok": True, "authenticated": True,
-                                    "device": device,
+                                    "session": token, "device": device,
                                     "user": {"name": "admin", "role": "owner"}},
                               {"Set-Cookie": f"nx_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}"})
 
@@ -7977,7 +7982,7 @@ class Handler(BaseHTTPRequestHandler):
                 SESSIONS[token] = {"at": time.time(), "last": time.time(), "ip": ip,
                                    "ua": str(self.headers.get("User-Agent") or "")[:160]}
             audit("login.device", ip)
-            return self._json(200, {"ok": True, "authenticated": True},
+            return self._json(200, {"ok": True, "authenticated": True, "session": token},
                               {"Set-Cookie": f"nx_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}"})
 
         if path == "/api/v1/auth/devices":
