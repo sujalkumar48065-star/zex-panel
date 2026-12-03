@@ -190,6 +190,11 @@ const VIEWS = {
 };
 
 function go(view) {
+  // A project drawer belongs to the view that opened it. Without this, a
+  // drawer opened from Files stayed glued over every later view (Proxies,
+  // Node, Logs), hiding the page the user just clicked.
+  const overlay = $('#modalHost');
+  if (overlay) overlay.innerHTML = '';
   S.view = view;
   const meta = VIEWS[view] || VIEWS.dashboard;
   $('#viewTitle').textContent = meta.title;
