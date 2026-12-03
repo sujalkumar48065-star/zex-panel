@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.22"
+PANEL_VERSION = "15.16.23"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -8318,7 +8318,11 @@ class Handler(BaseHTTPRequestHandler):
                                         "runtime": tpl["runtime"], "kind": tpl["kind"],
                                         "note": tpl["note"]})
                 for fname, content in tpl["files"].items():
-                    PROJECTS.write_file(pid, fname, content)
+                    # write_file stores base64, exactly like the upload route;
+                    # passing the raw template source made every non-empty
+                    # template creation fail with "Incorrect padding".
+                    PROJECTS.write_file(
+                        pid, fname, base64.b64encode(content.encode()).decode())
                 audit("project.create", "%s from %s" % (pid, name))
                 hook_fire("project.created", {"id": pid, "template": name})
                 return self._json(200, {"ok": True, "project": proj,

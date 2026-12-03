@@ -1975,11 +1975,13 @@ async function viewNode(host) {
 
 async function viewGithub(host) {
   const gh = await api('/github');
+  const configured = (gh.workflows || []).length > 0;
   host.innerHTML = `
-    <div class="banner">
+    <div class="banner ${configured ? '' : 'warn'}">
       <div><strong>Fallback compute.</strong> If the Kaggle session dies, a private
         workflow can rebuild the node. Dispatch it from here; cancel when the
-        node is back.</div>
+        node is back.
+        ${configured ? '' : '<div class="hint" style="margin-top:6px">Not configured yet — add <span class="mono">.github/workflows/fallback.yml</span> to the state repo and reload.</div>'}</div>
     </div>
     <div class="card"><div class="card-h"><h3>Budget</h3>
       <span class="hint">private-repo minutes this month</span></div><div class="card-b">
@@ -2001,7 +2003,7 @@ async function viewGithub(host) {
       </div>
       <div style="display:flex;gap:9px;margin-top:14px;flex-wrap:wrap;align-items:center">
         <input id="ghMinutes" type="number" min="15" max="180" value="90" style="max-width:110px">
-        <button class="btn sm primary" id="ghRun">Dispatch fallback</button>
+        <button class="btn sm primary" id="ghRun" ${configured ? '' : 'disabled title="No fallback workflow in the state repo yet"'}>Dispatch fallback</button>
         <button class="btn sm danger" id="ghStop">Cancel runs</button>
         <button class="btn sm ghost" id="ghReload">Reload</button>
       </div>
@@ -2027,6 +2029,7 @@ async function viewGithub(host) {
 
   host.querySelector('#ghReload').onclick = () => render();
   host.querySelector('#ghRun').onclick = async () => {
+    if (!configured) { toast('Add .github/workflows/fallback.yml first', 'err'); return; }
     try {
       const minutes = Number(host.querySelector('#ghMinutes').value) || 90;
       const r = await api('/github/dispatch', { method: 'POST', body: { workflow: 'fallback.yml', minutes } });
@@ -2534,7 +2537,11 @@ applyTheme((() => {
 /* ------------------------------------------------------------------ about */
 
 async function viewAbout(host) {
-  const [a, sys, eps] = await Promise.all([api('/about'), loadSystem(), api('/endpoints')]);
+  const [a, sys, eps] = await Promise.all([
+    api('/about'),
+    loadSystem().catch(() => S.system || {}),
+    api('/endpoints').catch(() => ({ count: 0, endpoints: [] })),
+  ]);
   host.innerHTML = `
     <div class="grid g2">
       <div class="card"><div class="card-h"><h3>Panel</h3></div><div class="card-b">
@@ -3128,19 +3135,23 @@ async function viewAI(host) {
   };
   $('#aiSync').onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = 'syncing…';
-    try { await api('/ai/sync', { method: 'POST', body: {} }); } catch (err) { alert(err.message); }
+    try { await api('/ai/sync', { method: 'POST', body: {} }); } catch (err) { toast(err.message, 'err'); }
     render();
   };
   $('#aiDiscover').onclick = async (e) => {
     e.target.disabled = true;
-    try { const r = await api('/ai/discover', { method: 'POST', body: {} }); alert(`added ${r.added.length} · total ${r.total}`); }
-    catch (err) { alert(err.message); }
+    try {
+      const r = await api('/ai/discover', { method: 'POST', body: {} });
+      toast(`added ${(r.added || []).length} · total ${r.total || 0}`, 'ok');
+    } catch (err) { toast(err.message, 'err'); }
     render();
   };
   $('#aiScan').onclick = async (e) => {
     e.target.disabled = true;
-    try { const r = await api('/ai/scan', { method: 'POST', body: {} }); alert(r.found.length ? r.found.map((f) => `:${f.port} ${f.models} models`).join('\n') : 'no local OpenAI server found'); }
-    catch (err) { alert(err.message); }
+    try {
+      const r = await api('/ai/scan', { method: 'POST', body: {} });
+      toast((r.found || []).length ? `found ${r.found.length} local server(s)` : 'no local OpenAI server found', 'ok');
+    } catch (err) { toast(err.message, 'err'); }
     render();
   };
   $('#aiRoute').onclick = async () => {
@@ -3340,7 +3351,7 @@ async function viewProxies(host) {
       else if (path === '/proxies/validate') toast(`checked ${r.checked} · alive ${r.alive}`);
       else if (path === '/proxies/drop') toast(`dropped ${r.dropped}`);
       else if (path === '/proxies/config') toast(`target ${(r.target || 0).toLocaleString()} · ceiling ${(r.max_rows || 0).toLocaleString()}`);
-    } catch (err) { alert(err.message); }
+    } catch (err) { toast(err.message, 'err'); }
     btn.disabled = false; btn.textContent = old;
     render();
   };
@@ -3463,7 +3474,7 @@ async function viewProxies(host) {
   if (copy) copy.onclick = async () => {
     const url = copy.dataset.url || (location.origin + '/api/v1/proxies/source?format=txt');
     try { await navigator.clipboard.writeText(url); toast('export url copied'); }
-    catch { alert(url); }
+    catch { toast(url); }
   };
   $('#pxIngest').onclick = (e) => {
     const lines = $('#pxLines').value;
@@ -3530,7 +3541,7 @@ async function viewBots(host) {
       await api(`/bots/${encodeURIComponent(id)}/action`, {
         method: 'POST', body: { action, ...(body || {}) },
       });
-    } catch (err) { alert(err.message); }
+    } catch (err) { toast(err.message, 'err'); }
     render();
   };
 
@@ -3545,7 +3556,7 @@ async function viewBots(host) {
             const r = await api(`/bots/${encodeURIComponent(id)}/logs?n=200`);
             modal(`Logs · ${id}`, `<pre class="mono" style="white-space:pre-wrap;max-height:420px;overflow:auto">${
               esc((r.logs || []).map((l) => `${clock(l.t)} ${l.level} ${l.msg}`).join('\n') || 'no lines yet')}</pre>`, '');
-          } catch (err) { alert(err.message); }
+          } catch (err) { toast(err.message, 'err'); }
           return;
         }
         if (action === 'hook') {
@@ -3554,7 +3565,7 @@ async function viewBots(host) {
             modal('Webhook · ' + id, `<div class="hint">POST this URL to start/stop/restart the bot.</div>
               <pre class="mono" style="white-space:pre-wrap;margin-top:10px">${esc(r.url)}</pre>
               <div class="hint">body: <span class="mono">{"action":"restart"}</span></div>`, '');
-          } catch (err) { alert(err.message); }
+          } catch (err) { toast(err.message, 'err'); }
           return;
         }
         act(id, action);
