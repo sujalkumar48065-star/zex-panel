@@ -2901,6 +2901,7 @@ ENDPOINTS_SPEC = [
      "mint a one-line paste that turns any host into a lane"),
     ("POST", "/api/v1/auth/login", "public", "password -> session cookie"),
     ("POST", "/api/v1/login", "public", "alias of /api/v1/auth/login"),
+    ("GET", "/api/v1/auth/status", "public", "is this browser already carrying a live session"),
     ("POST", "/api/v1/auth/logout", "session", "drop the session"),
     ("GET", "/api/v1/sessions", "session", "signed-in devices"),
     ("POST", "/api/v1/sessions/revoke", "session", "revoke a device or all others"),
@@ -3398,6 +3399,10 @@ def actions_runs(limit: int = 5, ttl: int = 25) -> dict:
                 if r["status"] in ("queued", "in_progress", "waiting", "requested")]
         out["live"] = bool(live)
         out["last"] = out["runs"][0] if out["runs"] else None
+    elif code == 404:
+        # The workflow has not been mirrored into the state repo yet. That is
+        # "not configured", not a failing backend; keep it out of /errors.
+        out["missing"] = True
     else:
         out["error"] = str(data)[:200]
     _ACTIONS_CACHE.update({"at": time.time(), "data": out})
@@ -7377,6 +7382,11 @@ class Handler(BaseHTTPRequestHandler):
                                                    if _LEASE_AT else -1,
                                     "uptime_s": int(time.time() - START)})
 
+        # A cheap public answer lets the UI avoid probing /state before login
+        # (which produced a visible 401 in the browser console on every visit).
+        if path == "/api/v1/auth/status":
+            return self._json(200, {"authed": bool(self._authed())})
+
         # ---- readiness: one probe that says whether the panel can work ----
         if path == "/api/v1/ready":
             return self._json(200 if ready_report()["ok"] else 503, ready_report())
@@ -7665,7 +7675,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/backup":
             return self._json(200, {
                 "repo": GH_REPO, "branch": "main",
-                "mirror": "YOURNAME/spotifyplayxbot",
+                "mirror": "" if GH_REPO == "YOURNAME/spotifyplayxbot" else GH_REPO,
                 "node_sessions": len(NODE.get("_sessions") or {}),
                 "last_sync": NODE.get("_synced_at") or 0,
             })

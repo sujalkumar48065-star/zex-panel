@@ -274,11 +274,12 @@ function hostButtons(fleet) {
 }
 
 async function viewDashboard(host) {
-  const [sys, state, met, fleet] = await Promise.all([
+  const [sys, state, met, fleet, nhNow] = await Promise.all([
     loadSystem(),
     api('/state'),
     api('/metrics?probes=0').catch(() => ({ series: [] })),
     api('/lanes').catch(() => ({ hosts: [] })),
+    withTimeout(api('/node/health'), 9000).catch(() => null),
   ]);
   S.projects = state.projects || [];
   const node = sys.node || {};
@@ -294,10 +295,7 @@ async function viewDashboard(host) {
   const running = S.projects.filter((p) => ['RUNNING', 'SERVING'].includes(p.status)).length;
   const liveApp = S.projects.find((p) => p.runtime === 'python' && ['RUNNING', 'SERVING'].includes(p.status));
 
-  let nh = null;
-  if (node.online) {
-    try { nh = await withTimeout(api('/node/health'), 9000); } catch (e) { nh = null; }
-  }
+  const nh = node.online ? nhNow : null;
 
   const pctCls = (v) => (v > 88 ? 'bad' : v > 70 ? 'warn' : 'ok');
   const num = (v, d = 0) => (v == null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(d));
@@ -2861,15 +2859,22 @@ let bootRetried = false;
 
 async function boot() {
   try {
+    const auth = await api('/auth/status').catch(() => null);
+    if (auth && !auth.authed && !(await deviceLogin())) {
+      showGate();
+      return;
+    }
     const st = await api('/state');
     showApp();
     S.projects = st.projects || [];
-    const about = await api('/about').catch(() => null);
+    const [about, sys] = await Promise.all([
+      api('/about').catch(() => null),
+      loadSystem().catch(() => null),
+    ]);
     if (about) {
       S.about = about;
       $('#sideVersion').textContent = 'v' + about.panel.version;
     }
-    const sys = await loadSystem().catch(() => null);
     if (sys) updateChrome(sys);
     const hash = (location.hash || '').replace('#', '');
     go(VIEWS[hash] ? hash : 'dashboard');
