@@ -500,7 +500,7 @@ async function viewPanel(host) {
   const panel = sys.panel || {};
   const render = sys.render || {};
   const last = jan.last || {};
-  const next = last.at ? Math.max(0, (last.at + (jan.every_s || 300)) - Date.now() / 1000) : 0;
+  const next = last.at ? Math.max(0, (last.at + (jan.every_s || 300)) - Date.now() / 1000) : (jan.every_s || 300);
   const t = mem.total || 1;
   const share = (v) => Math.max(0, Math.min(100, (Number(v) || 0) / t * 100)).toFixed(2);
   const num = (v, d = 0) => (v == null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(d));
@@ -510,7 +510,7 @@ async function viewPanel(host) {
   host.innerHTML = `
     <div class="grid g2">
       <div class="card">
-        <div class="card-h"><h3>Panel resources</h3><span class="hint">Render · ${esc(render.name || 'nexora-cloud')}</span></div>
+        <div class="card-h"><h3>Panel resources</h3><span class="hint">Render · ${esc(render.name || 'Run Way Cloud')}</span></div>
         <div class="card-b">
           ${kv('CPU', `${num(cpu.pct, 1)}% of ${num(cpu.quota, 2)} core · ${num(cpu.cores, 2)} used · ${cpu.threads ?? '—'} threads`)}
           ${kv('Throttling', `${cpu.throttled ?? 0} of ${cpu.periods ?? 0} periods`)}
@@ -540,7 +540,7 @@ async function viewPanel(host) {
           ${kv('Log ring', `${jan.logs_held ?? 0} of ${jan.log_cap ?? 0} lines · trimmed every run`)}
           ${kv('Tmp files', bytes(jan.tmp_bytes ?? 0))}
           ${kv('Stale uploads dropped', String(last.uploads ?? 0))}
-          ${kv('Node temp', last.node ? 'cleaned on the node' : 'node offline or nothing to clean')}
+          ${kv('Node temp', last.node ? 'cleaned on the node' : ((sys.node || {}).online ? 'not cleaned yet' : 'node offline'))}
           ${kv('Memory composition', `<span class="mono" style="font-size:11px">anon ${bytes(mem.anon)} · kernel ${bytes(mem.kernel)} · cache ${bytes(mem.cache)} · free ${bytes(mem.available)}</span>`)}
           <div class="mstack">
             <i class="anon" style="width:${share(mem.anon)}%"></i>
@@ -605,7 +605,7 @@ async function viewPanel(host) {
           `${esc(s.type || '')} · ${s.suspended === 'suspended' ? 'suspended' : 'active'}
            ${s.url ? `· <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url)}</a>` : ''}`)).join('')
           : '<div class="empty">Render API did not answer.</div>'}
-        <p class="sub" style="margin:12px 0 0">Only <code>nexora-cloud</code> stays. Project code,
+        <p class="sub" style="margin:12px 0 0">Only <code>Run Way Cloud</code> stays. Project code,
           files and databases live on the Kaggle node — not here.</p>
       </div>
     </div>`;
@@ -2755,7 +2755,7 @@ async function viewTerminal(host) {
     </div><div class="card-b">
       <div class="term" id="termBox"></div>
       <div class="term-line"><span>$</span>
-        <input id="termIn" class="mono" placeholder="ls -la /root/nexora-projects"
+        <input id="termIn" class="mono" placeholder="ls -la /root"
           autocomplete="off" spellcheck="false">
         <button class="btn sm primary" id="termGo">Run</button>
       </div>

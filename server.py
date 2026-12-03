@@ -263,7 +263,7 @@ DEFAULT_SETTINGS = {
     # list, where a clock belongs.
     "lanes": [
         {"id": "kaggle", "name": "Kaggle", "kind": "kaggle", "enabled": True,
-         "role": "primary", "vcpu": 4, "ram_gb": 16, "disk_gb": 20,
+         "role": "primary", "vcpu": 4, "ram_gb": 32, "disk_gb": 20,
          "limit": "12 h session · renews itself",
          "note": "4 vCPU / 32 GB RAM / 20 GB working disk · the workhorse"},
         {"id": "lightning", "name": "Lightning", "kind": "studio", "enabled": False,
@@ -2533,7 +2533,7 @@ def backends() -> list:
     return rows
 
 
-def notify(message: str, title: str = "nexora", priority: str = "default"):
+def notify(message: str, title: str = "Run Way", priority: str = "default"):
     topic = settings().get("ntfy_topic") or NTFY_TOPIC
     if not message:
         return 0, {"error": "message required"}
@@ -3172,7 +3172,7 @@ def system_facts() -> dict:
         out["kaggle"] = {"code": 0, "status": f"error: {e}", "ref": kaggle_ref()}
     out["render"] = {
         "service": os.environ.get("RENDER_SERVICE_ID", "YOUR_SERVICE_ID"),
-        "name": os.environ.get("RENDER_SERVICE_NAME") or "nexora-cloud",
+        "name": os.environ.get("RENDER_SERVICE_NAME") or "Run Way Cloud",
         "region": os.environ.get("RENDER_REGION") or "",
         "self_url": SELF_URL,
         "free_tier": True,
@@ -4195,7 +4195,7 @@ def upload_finish(uid: str) -> dict:
 
 CF_TOKEN = os.environ.get("CF_TOKEN", "").strip()
 CF_ACCOUNT = os.environ.get("CF_ACCOUNT", "").strip()
-CF_WORKER = os.environ.get("CF_WORKER", "nexora").strip()
+CF_WORKER = os.environ.get("CF_WORKER", "runway").strip()
 CF_SUBDOMAIN = os.environ.get("CF_SUBDOMAIN", "").strip()
 CF_ORIGIN = (os.environ.get("CF_ORIGIN") or SELF_URL
              or "https://your-panel.onrender.com").rstrip("/")
@@ -4874,7 +4874,7 @@ STUDIO_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#08080c">
-<title>Studio — Nexora</title>
+<title>Studio — 𝐑ᴜɴ 𝐖ᴀʏ</title>
 <style>
 :root{--bg:#08080c;--elev:#0d0d14;--surf:#101017;--line:#1e1e2a;--ink:#e8e8f0;
 --dim:#8b8ba0;--accent:#6ee7b7;--warn:#fbbf24;--bad:#f87171}
@@ -8344,7 +8344,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/webhooks/test":
             if not self._authed():
                 return self._json(401, {"error": "auth"})
-            hook_fire("test", {"note": "hello from nexora", "panel": SELF_URL})
+            hook_fire("test", {"note": "hello from Run Way", "panel": SELF_URL})
             return self._json(200, {"ok": True, "fired_at": len(hooks())})
         if path == "/api/v1/2fa/setup":
             if not self._authed():
@@ -8857,7 +8857,7 @@ def watchdog_loop():
 
 
 def main():
-    log("nexora boot")
+    log("𝐑ᴜɴ 𝐖ᴀʏ boot")
     if ADMIN_PASSWORD_EPHEMERAL:
         log("ADMIN_PASSWORD is not set — generated one for this process", "ERROR")
         log(f"generated password: {ADMIN_PASSWORD}", "ERROR")
