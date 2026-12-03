@@ -113,21 +113,31 @@ function toast(msg, kind = '') {
 }
 
 function modal(title, bodyHTML, footerHTML) {
+  // Layer the modal over whatever is already in modalHost (usually the
+  // project drawer). Replacing innerHTML here used to close the drawer as a
+  // side effect of saving a file or adding an env var.
   const host = $('#modalHost');
-  host.innerHTML = `<div class="modal"><div class="modal-card">
+  const root = document.createElement('div');
+  root.className = 'modal';
+  root.innerHTML = `<div class="modal-card">
     <div class="modal-h"><h3 style="margin:0;font-size:14px">${esc(title)}</h3>
       <div class="spacer" style="flex:1"></div>
       <button class="iconbtn" data-close="1">✕</button></div>
     <div class="modal-b">${bodyHTML}</div>
     ${footerHTML ? `<div class="modal-f">${footerHTML}</div>` : ''}
-  </div></div>`;
-  const close = () => { host.innerHTML = ''; };
-  host.querySelectorAll('[data-close]').forEach((b) => b.onclick = close);
-  host.querySelector('.modal').onclick = (e) => { if (e.target.classList.contains('modal')) close(); };
-  return { close, root: host };
+  </div>`;
+  host.appendChild(root);
+  const close = () => { root.remove(); };
+  root.querySelectorAll('[data-close]').forEach((b) => b.onclick = close);
+  root.onclick = (e) => { if (e.target.classList.contains('modal')) close(); };
+  return { close, root };
 }
 
 function showGate() {
+  // A stale drawer/modal must never sit on top of the login form after a
+  // session expires or the user signs out.
+  const host = $('#modalHost');
+  if (host) host.innerHTML = '';
   $('#gate').classList.remove('hidden');
   $('#app').classList.add('hidden');
 }
@@ -389,7 +399,7 @@ async function viewDashboard(host) {
           ${statCard('CPU', num(cpu.pct, 1), '%', `${num(cpu.cores, 2)} of ${num(cpu.quota, 2)} core · ${cpu.threads ?? '—'} threads`, cpu.pct, pctCls(cpu.pct || 0))}
           ${statCard('Memory', bytes(mem.used), '', `${bytes(mem.cache)} cache · ${bytes(mem.available)} free of ${bytes(mem.total)}`, mem.pct, pctCls(mem.pct || 0))}
           ${statCard('Disk', bytes(disk.used), '', `${bytes(disk.free)} free of ${bytes(disk.total)} · shared host`, disk.pct, pctCls(disk.pct || 0))}
-          ${statCard('Requests', String(reqs.total ?? 0), '', `${reqs.get ?? 0} GET · ${reqs.post ?? 0} POST · ${reqs.errors ?? 0} err · up ${secs(panel.uptime_s || 0)}`, null)}
+          ${statCard('Requests', String(reqs.total ?? 0), '', `${reqs.get ?? 0} GET · ${reqs.post ?? 0} POST · ${reqs.errors ?? 0} 5xx · ${reqs.client_errors ?? 0} 4xx · up ${secs(panel.uptime_s || 0)}`, null)}
         </div>
       </div>
     </div>
@@ -509,7 +519,7 @@ async function viewPanel(host) {
           ${kv('Disk path', `<span class="mono" style="font-size:11px">${esc(disk.path || '/')}</span>`)}
           ${kv('Network', `${num(net.kbps, 1)} kB/s · rx ${bytes(net.rx)} · tx ${bytes(net.tx)}`)}
           ${kv('Host load', `${num(load['1'], 2)} / ${num(load['5'], 2)} / ${num(load['15'], 2)} · host-wide, noisy`)}
-          ${kv('Requests', `${reqs.total ?? 0} total · ${reqs.get ?? 0} GET · ${reqs.post ?? 0} POST · ${reqs.errors ?? 0} errors · ${num(reqs.per_min, 2)}/min`)}
+          ${kv('Requests', `${reqs.total ?? 0} total · ${reqs.get ?? 0} GET · ${reqs.post ?? 0} POST · ${reqs.errors ?? 0} 5xx · ${reqs.client_errors ?? 0} 4xx · ${num(reqs.per_min, 2)}/min`)}
           ${kv('Runtime', `python ${esc(panel.python || '—')} · pid ${panel.pid || '—'} · ${secs(panel.uptime_s || 0)} up`)}
         </div>
       </div>

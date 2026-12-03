@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.20"
+PANEL_VERSION = "15.16.21"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -231,7 +231,7 @@ def leader_loop() -> None:
         time.sleep(LEASE_RENEW)
 # Served-request counters. Cheap to bump, and the dashboard reads them as a
 # liveness signal that does not depend on the node.
-REQS = {"total": 0, "get": 0, "post": 0, "errors": 0, "last": 0}
+REQS = {"total": 0, "get": 0, "post": 0, "errors": 0, "client_errors": 0, "last": 0}
 REQS_LOCK = threading.Lock()
 _KAG = {"at": 0, "code": 0, "data": None}
 _DEPLOYS = {"at": 0, "rows": []}
@@ -6079,6 +6079,12 @@ def lanes_state(ttl: int = 20) -> dict:
                 row["live"] = True
                 row["status"] = "running"
                 row["detail"] = running[0]["ref"]
+            elif (NODE or {}).get("url") and (now - int((NODE or {}).get("at") or 0)) < 180:
+                # The Kaggle API can answer "None" while the tunnel is live.
+                # The tunnel is the stronger fact: work is actually reachable.
+                row["live"] = True
+                row["status"] = "running"
+                row["detail"] = "%s · tunnel live" % ((NODE or {}).get("host") or "tunnel")
             elif slots:
                 row["status"] = "idle"
                 row["detail"] = slots[0]["status"]
@@ -6785,7 +6791,10 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code, obj, extra=None):
         if code >= 400:
             with REQS_LOCK:
-                REQS["errors"] += 1
+                if code >= 500:
+                    REQS["errors"] += 1
+                else:
+                    REQS["client_errors"] = REQS.get("client_errors", 0) + 1
         self._send(code, json.dumps(obj).encode(), "application/json", extra)
 
     def _origin_ok(self, path: str) -> bool:
