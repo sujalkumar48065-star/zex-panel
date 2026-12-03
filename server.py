@@ -6084,7 +6084,7 @@ def lanes_state(ttl: int = 20) -> dict:
                 row["live"] = True
                 row["status"] = "running"
                 row["detail"] = running[0]["ref"]
-            elif (NODE or {}).get("url") and (now - int((NODE or {}).get("at") or 0)) < 180:
+            elif (NODE or {}).get("url") and (now - int((NODE or {}).get("at") or 0)) < 300:
                 # The Kaggle API can answer "None" while the tunnel is live.
                 # The tunnel is the stronger fact: work is actually reachable.
                 row["live"] = True
@@ -6370,6 +6370,7 @@ def probe_lane_once() -> dict:
                 UPTIME_HIST.setdefault("lane", deque(maxlen=180)).append(
                     (int(time.time()), 0, True))
             NODE["answered_at"] = int(time.time())
+            NODE["at"] = int(time.time())
             return {"lane": "tunnel", "ok": True}
     with UPTIME_LOCK:
         UPTIME["lane"] = {"ok": False, "ms": 0, "at": int(time.time()),
