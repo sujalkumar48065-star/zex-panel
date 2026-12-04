@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.26"
+PANEL_VERSION = "15.16.27"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -8720,7 +8720,12 @@ class Handler(BaseHTTPRequestHandler):
                         return self._json(400, {"error": str(e)})
                 if not tail:
                     try:
-                        return self._json(200, {"project": PROJECTS.update(pid, body)})
+                        out = PROJECTS.update(pid, body)
+                        # A visibility or runtime change must be visible on the
+                        # next request, not after the one-minute cache expires.
+                        _PUBLIC_CACHE.pop(pid, None)
+                        _RUNTIME_CACHE.pop(pid, None)
+                        return self._json(200, {"project": out})
                     except ValueError as e:
                         return self._json(400, {"error": str(e)})
 
@@ -8830,7 +8835,10 @@ class Handler(BaseHTTPRequestHandler):
                         pid, (q.get("path") or [""])[0])})
                 if tail and tail[0] == "data" and len(tail) > 1:
                     return self._json(200, {"dropped": PROJECTS.data_delete(pid, tail[1])})
-                return self._json(200, {"removed": PROJECTS.delete(pid)})
+                out = PROJECTS.delete(pid)
+                _PUBLIC_CACHE.pop(pid, None)
+                _RUNTIME_CACHE.pop(pid, None)
+                return self._json(200, {"removed": out})
             with STORE_LOCK:
                 before = len(STORE["projects"])
                 STORE["projects"] = [p for p in STORE["projects"] if p["id"] != pid]
