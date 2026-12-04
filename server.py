@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.27"
+PANEL_VERSION = "15.16.28"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -6853,15 +6853,21 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code, body: bytes, ctype="application/json", extra=None):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
-        for k, v in (extra or {}).items():
-            self.send_header(k, v)
-        self.end_headers()
-        self.wfile.write(body)
+        # A browser that navigates away mid-response is not a server error.
+        # Writing to a closed socket raised BrokenPipeError, which the caller's
+        # except block logged as a failure and showed up on the error card.
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def _json(self, code, obj, extra=None):
         if code >= 400:
