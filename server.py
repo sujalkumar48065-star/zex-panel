@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.28"
+PANEL_VERSION = "15.16.29"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -8784,8 +8784,22 @@ class Handler(BaseHTTPRequestHandler):
 
         return self._json(404, {"error": "not found"})
 
+    def do_PUT(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/p/"):
+            return self._serve_project(path)
+        return self._json(405, {"error": "method not allowed"})
+
+    def do_PATCH(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/p/"):
+            return self._serve_project(path)
+        return self._json(405, {"error": "method not allowed"})
+
     def do_DELETE(self):
         path = urllib.parse.urlparse(self.path).path
+        if path.startswith("/p/"):
+            return self._serve_project(path)
         if not self._origin_ok(path):
             return self._json(403, {"error": "origin token required"})
         if not self._authed():
