@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.25"
+PANEL_VERSION = "15.16.26"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -3538,8 +3538,25 @@ def node_base() -> str:
 
 
 _RUNTIME_CACHE = {}
+_PUBLIC_CACHE = {}
 _RUNTIME_TTL = 60
 DOCS_PATH = os.path.join(HERE, "docs.md")
+
+
+def project_public(pid: str) -> bool:
+    now = time.time()
+    hit = _PUBLIC_CACHE.get(pid)
+    if hit and now - hit[0] < _RUNTIME_TTL:
+        return hit[1]
+    public = True
+    try:
+        rec = PROJECTS.get(pid) if PROJECTS else None
+        if rec is not None:
+            public = bool(rec.get("public", True))
+    except Exception:
+        public = True
+    _PUBLIC_CACHE[pid] = (now, public)
+    return public
 
 
 def project_runtime(pid: str) -> str:
@@ -7002,6 +7019,8 @@ class Handler(BaseHTTPRequestHandler):
             # root-relative links keep working.
             rest = path[len("/p/"):]
             pid, _, tail = rest.partition("/")
+            if not project_public(pid) and not self._authed():
+                return self._json(403, {"error": "private project"})
             if tail in ("app", "app/") or tail.startswith("app/"):
                 if project_runtime(pid) == "python":
                     tail = tail[3:].lstrip("/")
@@ -7745,6 +7764,12 @@ class Handler(BaseHTTPRequestHandler):
             REQS["post"] += 1
             REQS["last"] = time.time()
         path = urllib.parse.urlparse(self.path).path
+        # A hosted web app owns its own POST endpoints. Route public project
+        # traffic before the admin origin check: the browser talking to a
+        # user's site is not an admin, and the panel adds the node token when
+        # it forwards the request.
+        if path.startswith("/p/"):
+            return self._serve_project(path)
         if not self._origin_ok(path):
             return self._json(403, {"error": "origin token required"})
         body = self._body()

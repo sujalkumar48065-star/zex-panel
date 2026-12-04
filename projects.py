@@ -62,22 +62,31 @@ class AttachedProc:
     which also protects against pid reuse.
     """
 
-    def __init__(self, pid: int, marker: str = ""):
+    def __init__(self, pid: int, marker: str = "", cwd: str = ""):
         self.pid = int(pid)
         self.marker = marker or ""
+        self.cwd = cwd or ""
 
     def poll(self):
         try:
             os.kill(self.pid, 0)
         except OSError:
             return 0
+        if self.cwd:
+            try:
+                if os.path.realpath("/proc/%d/cwd" % self.pid) != os.path.realpath(self.cwd):
+                    return 0
+            except OSError:
+                return 0
         if self.marker:
             try:
                 with open("/proc/%d/cmdline" % self.pid, "rb") as f:
                     cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
             except OSError:
                 return 0
-            if self.marker not in cmd:
+            # A custom start command ("node index.js") need not name the
+            # entry point; the directory check above already identified it.
+            if self.marker not in cmd and not self.cwd:
                 return 0
         return None
 
@@ -501,7 +510,7 @@ class Manager:
                 "autostart": autostart,
                 "desired_state": "running" if autostart else "stopped",
                 "created": _now(), "env": {}, "data": {},
-                "keys": [], "health_path": body.get("health_path", "/health"),
+                "keys": [], "health_path": str(body.get("health_path") or ""),
                 "public": bool(body.get("public", True)),
                 "entry": entry,
                 "python": str(body.get("python") or ""),
@@ -1220,7 +1229,7 @@ class Manager:
             except (TypeError, ValueError):
                 continue
             marker = self.path(pid, self._entry(rec))
-            proc = AttachedProc(os_pid, marker)
+            proc = AttachedProc(os_pid, marker, self.dir(pid))
             if proc.poll() is not None:
                 continue
             self.procs[pid] = proc

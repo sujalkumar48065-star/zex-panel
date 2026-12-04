@@ -429,7 +429,8 @@ class Handler(BaseHTTPRequestHandler):
         ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".webm": "video/webm",
     }
 
-    def _public(self, path: str):
+    def _public(self, path: str, method: str = "GET", body=None,
+                ctype: str = ""):
         """Serve /p/<id>/ — a static tree, or a live app proxied to its port."""
         rest = path[len("/p/"):]
         pid, _, tail = rest.partition("/")
@@ -444,7 +445,11 @@ class Handler(BaseHTTPRequestHandler):
             query = urllib.parse.urlsplit(self.path).query
             target = "http://127.0.0.1:%d/%s%s" % (
                 port, tail, ("?" + query) if query else "")
-            req = urllib.request.Request(target, method="GET")
+            req = urllib.request.Request(
+                target, data=body if method not in ("GET", "HEAD") else None,
+                method=method)
+            if body is not None and ctype:
+                req.add_header("Content-Type", ctype)
             for hdr in ("Accept", "Accept-Language", "User-Agent", "Range"):
                 if self.headers.get(hdr):
                     req.add_header(hdr, self.headers[hdr])
@@ -462,6 +467,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._json(502, {"error": "app did not answer",
                                         "detail": str(e)[:240]})
+        if method not in ("GET", "HEAD"):
+            return self._json(405, {"error": "static files are read-only"})
         rel = tail or "index.html"
         try:
             target = MGR.path(pid, rel)
@@ -563,6 +570,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": str(e)})
 
     def do_POST(self):
+        raw_path = self.path.split("?", 1)[0]
+        if raw_path.startswith("/p/"):
+            if not self._auth():
+                return self._json(401, {"error": "bad token"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(n) if n else None
+                return self._public(raw_path, "POST", raw,
+                                    self.headers.get("Content-Type", ""))
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
         if not self._ok():
             return
         path, q = self._parts()
