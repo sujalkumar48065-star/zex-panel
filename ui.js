@@ -910,6 +910,10 @@ async function tabOverview(body, rec) {
           <input id="ovStall" value="${esc(rec.stall_s || 900)}" inputmode="numeric" autocomplete="off"></div>
         <div class="field"><label>Entry point</label>
           <input id="ovEntry" value="${esc(rec.entry || 'main.py')}" autocomplete="off"></div>
+        <div class="field"><label>Build command</label>
+          <input id="ovBuild" value="${esc(rec.build_cmd || '')}" placeholder="pip install -r requirements.txt" autocomplete="off"></div>
+        <div class="field"><label>Start command</label>
+          <input id="ovStart" value="${esc(rec.start_cmd || '')}" placeholder="python main.py (blank = entry point)" autocomplete="off"></div>
       </div>
       <label style="display:flex;gap:9px;align-items:center;font-size:12.5px;color:var(--text-2);margin-top:4px">
         <input type="checkbox" id="ovAuto" ${rec.autostart ? 'checked' : ''} style="width:auto">
@@ -926,6 +930,7 @@ async function tabOverview(body, rec) {
       <span class="pill ${d.ready ? 'ok' : 'bad'}">${d.ready ? 'ready' : 'not installed'}</span></div>
       <div class="card-b">
         ${d.detail ? `<div class="banner">${esc(d.detail)}</div>` : ''}
+        ${d.last_build && d.last_build.ok === false ? `<div class="banner bad">${esc(d.last_build.phase || 'BUILD_FAILED')}${d.last_build.tail && d.last_build.tail.length ? ': ' + esc(d.last_build.tail.slice(-3).join(' · ')) : ''}</div>` : ''}
         <div class="kv">
           <div class="k">Installed</div><div class="v">${d.count ?? 0} packages</div>
           <div class="k">Interpreter</div><div class="v mono">${esc(d.python || '—')}</div>
@@ -1028,6 +1033,8 @@ async function tabOverview(body, rec) {
           heartbeat_file: body.querySelector('#ovHeart').value.trim(),
           stall_s: parseInt(body.querySelector('#ovStall').value, 10) || 900,
           entry: body.querySelector('#ovEntry').value.trim() || 'main.py',
+          build_cmd: body.querySelector('#ovBuild').value.trim(),
+          start_cmd: body.querySelector('#ovStart').value.trim(),
           autostart: body.querySelector('#ovAuto').checked,
         },
       });

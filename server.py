@@ -63,7 +63,7 @@ TMPDIR = tempfile.gettempdir()
 LOCAL_STORE = os.path.join(TMPDIR, "nexora-store.json")
 
 PORT = int(os.environ.get("PORT", "10000"))
-PANEL_VERSION = "15.16.23"
+PANEL_VERSION = "15.16.24"
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 # A generated password is unreachable: it is minted in the server process and
 # never shown anywhere, so the panel would look up while refusing every login.
@@ -3975,6 +3975,58 @@ UNZIP_LINES = [
 UNZIP_SCRIPT = "\n".join(UNZIP_LINES) + "\n"
 
 
+_RESUME = {"url": "", "at": 0}
+
+
+def resume_hosted(url: str) -> None:
+    """Bring managed projects back after the node starts a new session.
+
+    A Kaggle notebook is a new 12-hour machine every time. Files and settings
+    live in the store, but the processes do not, so without this a site that
+    was RUNNING before the renewal silently reads STOPPED afterwards. Only
+    projects the user left in the running state are resumed; a project that
+    was stopped, or whose last build failed, stays down.
+    """
+    if not PROJECTS:
+        return
+    for _ in range(40):
+        try:
+            code, _h = node_forward("/health", timeout=8)
+            if code == 200:
+                break
+        except Exception:
+            pass
+        time.sleep(3)
+    else:
+        return
+    try:
+        rows = PROJECTS.list()
+    except Exception as e:
+        log(f"resume: cannot list projects: {e}", "WARN")
+        return
+    for rec in rows:
+        pid = rec.get("id")
+        runtime = rec.get("runtime")
+        if not pid or runtime not in ("python", "worker"):
+            continue
+        if str(rec.get("status") or "") in ("RUNNING", "SERVING"):
+            continue
+        lb = rec.get("last_build") or {}
+        if lb.get("ok") is False and lb.get("phase") in (
+                "BUILD_FAILED", "DEPS_FAILED", "ERROR"):
+            continue
+        desired = str(rec.get("desired_state") or "")
+        if not desired:
+            desired = "running" if rec.get("autostart") else "stopped"
+        if desired != "running":
+            continue
+        try:
+            log(f"resume {pid}: node session changed · starting")
+            PROJECTS.start(pid)
+        except Exception as e:
+            log(f"resume {pid} failed: {e}", "WARN")
+
+
 def node_exec(cmd: str, cwd: str = "", timeout: int = 300) -> dict:
     code, data = node_forward("/exec", "POST",
                               {"cmd": cmd, "cwd": cwd, "timeout": timeout},
@@ -6926,6 +6978,11 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get("Content-Type")
         if ctype:
             req.add_header("Content-Type", ctype)
+        # Project traffic is public at the panel but the node only accepts
+        # requests that carry its token. Without this every /p/ request was a
+        # 401 and a hosted site looked down.
+        if NODE_TOKEN:
+            req.add_header("X-Node-Token", NODE_TOKEN)
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
                 raw = r.read(8 * 1024 * 1024)
@@ -8153,6 +8210,7 @@ class Handler(BaseHTTPRequestHandler):
             if expected and not hmac.compare_digest(tok, expected):
                 return self._json(401, {"error": "bad token"})
             url_in = str(body.get("url") or "")
+            promoted = False
             mode_in = str(body.get("mode") or ("tunnel" if url_in else "poll"))
             NODE["mode"] = mode_in
             lane_in = str(body.get("lane") or body.get("role") or "").strip()[:24]
@@ -8182,11 +8240,13 @@ class Handler(BaseHTTPRequestHandler):
                     NODE.update({"url": url_in, "user": sessions[url_in].get("user") or "",
                                  "pass": sessions[url_in].get("pass") or "",
                                  "host": sessions[url_in].get("host") or ""})
+                    promoted = True
                 elif url_in != NODE.get("url"):
                     if (sessions[url_in].get("started") or 0) > (cur.get("started") or 0):
                         NODE.update({"url": url_in, "user": sessions[url_in].get("user") or "",
                                      "pass": sessions[url_in].get("pass") or "",
                                      "host": sessions[url_in].get("host") or ""})
+                        promoted = True
                     else:
                         NODE["at"] = int(time.time())
                         return self._json(200, {"ok": True, "ignored": "older session",
@@ -8199,6 +8259,13 @@ class Handler(BaseHTTPRequestHandler):
                 NODE["_saved_at"] = time.time()
                 threading.Thread(target=node_save, daemon=True).start()
             log(f"node checked in: {body.get('host')} {body.get('url')}")
+            # A new tunnel URL means a new machine (or a repaired agent). Its
+            # old processes are gone; resume what the user left running.
+            if promoted and NODE.get("url"):
+                _RESUME["url"] = NODE["url"]
+                _RESUME["at"] = time.time()
+                threading.Thread(target=resume_hosted, args=(NODE["url"],),
+                                 daemon=True).start()
             return self._json(200, {"ok": True})
 
         if path == "/api/v1/ping":

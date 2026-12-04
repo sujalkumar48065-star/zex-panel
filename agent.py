@@ -380,6 +380,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send(self, code, raw, ctype, cache="no-store"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _body(self):
         try:
             n = int(self.headers.get("Content-Length") or 0)
@@ -406,7 +414,90 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
+    MIME = {
+        ".html": "text/html; charset=utf-8", ".htm": "text/html; charset=utf-8",
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".mjs": "application/javascript; charset=utf-8",
+        ".json": "application/json", ".map": "application/json",
+        ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+        ".xml": "application/xml", ".pdf": "application/pdf",
+        ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+        ".gif": "image/gif", ".svg": "image/svg+xml", ".webp": "image/webp",
+        ".ico": "image/x-icon", ".woff": "font/woff", ".woff2": "font/woff2",
+        ".ttf": "font/ttf", ".otf": "font/otf", ".wasm": "application/wasm",
+        ".mp3": "audio/mpeg", ".mp4": "video/mp4", ".webm": "video/webm",
+    }
+
+    def _public(self, path: str):
+        """Serve /p/<id>/ — a static tree, or a live app proxied to its port."""
+        rest = path[len("/p/"):]
+        pid, _, tail = rest.partition("/")
+        rec = MGR.get(pid) if MGR else None
+        if not rec:
+            return self._json(404, {"error": "unknown project"})
+        if rec.get("runtime") == "python":
+            if str(rec.get("status") or "") not in ("RUNNING", "SERVING"):
+                return self._json(503, {"error": "project is not running",
+                                        "status": rec.get("status")})
+            port = MGR.port(pid)
+            query = urllib.parse.urlsplit(self.path).query
+            target = "http://127.0.0.1:%d/%s%s" % (
+                port, tail, ("?" + query) if query else "")
+            req = urllib.request.Request(target, method="GET")
+            for hdr in ("Accept", "Accept-Language", "User-Agent", "Range"):
+                if self.headers.get(hdr):
+                    req.add_header(hdr, self.headers[hdr])
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw = r.read(32 * 1024 * 1024)
+                    return self._send(r.status, raw,
+                                      r.headers.get("Content-Type",
+                                                    "application/octet-stream"))
+            except urllib.error.HTTPError as e:
+                raw = e.read(1024 * 1024)
+                return self._send(e.code, raw,
+                                  e.headers.get("Content-Type",
+                                                "application/octet-stream"))
+            except Exception as e:
+                return self._json(502, {"error": "app did not answer",
+                                        "detail": str(e)[:240]})
+        rel = tail or "index.html"
+        try:
+            target = MGR.path(pid, rel)
+        except ValueError:
+            return self._json(400, {"error": "bad path"})
+        if os.path.isdir(target):
+            rel = (rel.rstrip("/") + "/index.html").lstrip("/")
+            target = MGR.path(pid, rel)
+        if not os.path.isfile(target) and "." not in os.path.basename(rel or ""):
+            # Single page apps route on the client; send them index.html.
+            fallback = MGR.path(pid, "index.html")
+            if os.path.isfile(fallback):
+                target = fallback
+                rel = "index.html"
+        if not os.path.isfile(target):
+            return self._json(404, {"error": "not found", "path": rel})
+        ext = os.path.splitext(target)[1].lower()
+        try:
+            with open(target, "rb") as f:
+                raw = f.read(32 * 1024 * 1024)
+        except OSError as e:
+            return self._json(500, {"error": str(e)})
+        cache = "public, max-age=60" if ext not in (".html", ".json") else "no-store"
+        return self._send(200, raw, self.MIME.get(ext,
+                                                  "application/octet-stream"), cache)
+
     def do_GET(self):
+        # Public project traffic comes from the panel with the node token; it
+        # is the one route a browser reaches through the panel's own URL.
+        if self.path.split("?", 1)[0].startswith("/p/"):
+            if not self._auth():
+                return self._json(401, {"error": "bad token"})
+            try:
+                return self._public(self.path.split("?", 1)[0])
+            except Exception as e:
+                return self._json(500, {"error": str(e)})
         if not self._ok():
             return
         path, q = self._parts()
@@ -442,7 +533,10 @@ class Handler(BaseHTTPRequestHandler):
                              "status": rec.get("status")})
                 return self._json(200, data)
             if path == "/deps":
-                return self._json(404, {"error": "deps unsupported"})
+                pid = (q.get("id") or [""])[0]
+                if not pid:
+                    return self._json(400, {"error": "id required"})
+                return self._json(200, MGR.deps_info(pid))
             if path == "/fs":
                 return self._json(200, fs_entries((q.get("path") or [""])[0]))
             if path == "/fs/read":

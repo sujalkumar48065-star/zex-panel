@@ -48,8 +48,54 @@ ZIP_TOTAL = 32 * 1024 * 1024    # largest expanded tree accepted from one archiv
 ZIP_ENTRIES = 800               # ceiling on files inside one archive
 DEPS_DIR = ".deps"              # pip --target home, never persisted to the repo
 DEPS_TIMEOUT = 300              # seconds pip may take before the install is failed
+BUILD_TIMEOUT = 600             # seconds a project build command may take
 PORT_BASE = 8100
 PORT_TOP = 8999
+
+
+class AttachedProc:
+    """A process that outlived the supervisor, found again after a restart.
+
+    The agent can re-exec itself to pick up new code. The project children keep
+    running, so the new process must adopt them instead of starting duplicates
+    that fight over the same port. `poll()` checks the pid and the command line,
+    which also protects against pid reuse.
+    """
+
+    def __init__(self, pid: int, marker: str = ""):
+        self.pid = int(pid)
+        self.marker = marker or ""
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+        except OSError:
+            return 0
+        if self.marker:
+            try:
+                with open("/proc/%d/cmdline" % self.pid, "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError:
+                return 0
+            if self.marker not in cmd:
+                return 0
+        return None
+
+    def wait(self, timeout=None):
+        end = time.time() + timeout if timeout else None
+        while self.poll() is None:
+            if end and time.time() > end:
+                raise subprocess.TimeoutExpired("attached", timeout)
+            time.sleep(0.5)
+        return 0
+
+    def terminate(self):
+        with suppress(OSError):
+            os.kill(self.pid, signal.SIGTERM)
+
+    def kill(self):
+        with suppress(OSError):
+            os.kill(self.pid, signal.SIGKILL)
 
 PY_MAIN = '''#!/usr/bin/env python3
 """Starter runtime for this project.
@@ -234,6 +280,9 @@ class Manager:
         self._normalize()
         self._hydrate()
         self._materialize()
+        self.pidfile = os.path.join(os.path.dirname(self.root), "proc-pids.json")
+        self._restart_logged = set()
+        self._reattach()
         threading.Thread(target=self._boot_autostart, daemon=True).start()
 
     def _boot_autostart(self):
@@ -244,6 +293,8 @@ class Manager:
         for rec in self._projects():
             pid = rec.get("id")
             if not pid or not rec.get("autostart"):
+                continue
+            if str(rec.get("desired_state") or "running") == "stopped":
                 continue
             if rec.get("runtime", "static") == "static":
                 continue
@@ -441,14 +492,25 @@ class Manager:
                        "api": "python"}.get(runtime, runtime)
             if runtime not in ("static", "python", "worker"):
                 runtime = "static"
+            entry = _safe_rel(str(body.get("entry") or "main.py")) or "main.py"
+            autostart = bool(body.get("autostart", runtime != "static"))
             rec = {
                 "id": pid, "name": name, "runtime": runtime,
                 "region": body.get("region", "render / oregon"),
                 "note": body.get("note", ""),
-                "autostart": bool(body.get("autostart", runtime != "static")),
+                "autostart": autostart,
+                "desired_state": "running" if autostart else "stopped",
                 "created": _now(), "env": {}, "data": {},
                 "keys": [], "health_path": body.get("health_path", "/health"),
                 "public": bool(body.get("public", True)),
+                "entry": entry,
+                "python": str(body.get("python") or ""),
+                "restart_policy": str(body.get("restart_policy") or "always"),
+                "heartbeat_file": str(body.get("heartbeat_file") or ""),
+                "stall_s": max(30, int(body.get("stall_s") or 900)),
+                "schedule": list(body.get("schedule") or []),
+                "build_cmd": str(body.get("build_cmd") or ""),
+                "start_cmd": str(body.get("start_cmd") or body.get("cmd") or ""),
                 "url": "",
             }
             os.makedirs(self.dir(pid), exist_ok=True)
@@ -459,9 +521,9 @@ class Manager:
             if runtime == "static":
                 starter["index.html"] = STATIC_INDEX.replace("__NAME__", name).replace("__ID__", pid)
             elif runtime == "python":
-                starter["main.py"] = PY_MAIN
+                starter[entry] = PY_MAIN
             elif runtime == "worker":
-                starter["main.py"] = WORKER_MAIN
+                starter[entry] = WORKER_MAIN
             blob = self._blob(pid)
             blob["files"] = {k: base64.b64encode(v.encode()).decode()
                              for k, v in starter.items()}
@@ -471,7 +533,10 @@ class Manager:
             self._mutate(lambda projs: projs.append(rec))
             self._persist(pid)
             self.plog(pid, f"project created · {runtime} · {name}")
-            if rec["autostart"] and os.environ.get("AGENT_AUTOSTART", "1").lower() not in ("0", "false", "no", "off"):
+            # A project the user just asked to start must start now. The
+            # AGENT_AUTOSTART switch only controls replaying old projects on a
+            # fresh node; it must not make the Create button look broken.
+            if rec["autostart"]:
                 try:
                     self.start(pid)
                 except Exception as e:
@@ -505,6 +570,10 @@ class Manager:
             out["status"] = "SERVING" if has_files else "EMPTY"
         else:
             out["status"] = "RUNNING" if alive else ("STOPPED" if proc is None else "EXITED")
+            lb = rec.get("last_build") or {}
+            if (not alive and lb.get("ok") is False
+                    and lb.get("phase") in ("BUILD_FAILED", "DEPS_FAILED", "ERROR")):
+                out["status"] = str(lb["phase"])
         out["port"] = self.ports.get(pid) if runtime != "static" else None
         out["uptime_s"] = int(time.time() - self.started[pid]) if alive and pid in self.started else 0
         out["last_exit"] = self.exits.get(pid)
@@ -587,13 +656,44 @@ class Manager:
         rec = self._find(pid)
         if not rec:
             raise ValueError("unknown project")
-        for field in ("name", "note", "region", "health_path"):
+        for field in ("name", "note", "region", "health_path", "build_cmd",
+                      "start_cmd", "cmd", "heartbeat_file", "restart_policy",
+                      "entry", "python"):
             if field in body:
-                rec[field] = body[field]
+                rec[field] = str(body.get(field) or "")
+        if "entry" in body:
+            rec["entry"] = _safe_rel(str(body.get("entry") or "")) or "main.py"
+        if "stall_s" in body:
+            try:
+                rec["stall_s"] = max(30, min(86400, int(body.get("stall_s") or 900)))
+            except (TypeError, ValueError):
+                rec["stall_s"] = 900
         if "autostart" in body:
             rec["autostart"] = bool(body["autostart"])
         if "public" in body:
             rec["public"] = bool(body["public"])
+        if isinstance(body.get("schedule"), list):
+            now = _now()
+            rows = []
+            for raw in body["schedule"][:64]:
+                if not isinstance(raw, dict):
+                    continue
+                row = {"action": str(raw.get("action") or "restart"),
+                       "enabled": bool(raw.get("enabled", True))}
+                if raw.get("every"):
+                    try:
+                        row["every"] = max(30, min(604800, int(raw["every"])))
+                    except (TypeError, ValueError):
+                        continue
+                elif raw.get("at"):
+                    if not re.match(r"^\d{1,2}:\d{2}$", str(raw["at"])):
+                        continue
+                    row["at"] = str(raw["at"])
+                else:
+                    continue
+                row["last"] = int(raw.get("last") or now)
+                rows.append(row)
+            rec["schedule"] = rows
         if isinstance(body.get("env"), dict):
             env = dict(rec.get("env") or {})
             for k, v in body["env"].items():
@@ -672,8 +772,16 @@ class Manager:
                     os.killpg(pgid, signal.SIGKILL)
         return killed
 
-    def kill(self, pid: str) -> dict:
-        """Stop the project and sweep anything left in its directory."""
+    def kill(self, pid: str, keep_desired: bool = False) -> dict:
+        """Stop the project and sweep anything left in its directory.
+
+        keep_desired leaves desired_state alone so the supervisor can bring a
+        wedged process back. The API kill is a hard stop and records it.
+        """
+        rec = self._find(pid)
+        if rec and not keep_desired:
+            rec["desired_state"] = "stopped"
+            self._save()
         n = self.kill_group(pid)
         self.procs.pop(pid, None)
         self.crashes.pop(pid, None)
@@ -693,49 +801,142 @@ class Manager:
         self.plog(pid, f"kill all · {n} group(s)", "WARN")
         return {"ok": True, "killed": n, "project": self.get(pid) or {}}
 
+    # ------------------------------------------------------------ runtime
+
+    def _interpreter(self, rec: dict) -> str:
+        raw = str(rec.get("python") or "").strip()
+        if raw and os.path.isfile(raw) and os.access(raw, os.X_OK):
+            return raw
+        return sys.executable
+
+    def _entry(self, rec: dict) -> str:
+        return _safe_rel(str(rec.get("entry") or "main.py")) or "main.py"
+
+    def _deps_env(self, pid: str, rec: dict, port: int) -> dict:
+        return project_env(pid, rec, self.dir(pid), port, self.path(pid, DEPS_DIR))
+
+    def run_build(self, pid: str) -> dict:
+        """Run the project's build command, if it has one.
+
+        A real host separates build from run: the build may install OS or npm
+        packages, compile assets and fail loudly, and it is not retried every
+        twenty seconds by the supervisor. `build_cmd` is that hook; an empty
+        value means there is nothing to build.
+        """
+        rec = self._find(pid)
+        if not rec:
+            raise ValueError("unknown project")
+        cmd = str(rec.get("build_cmd") or "").strip()
+        if not cmd:
+            return {"ok": True, "skipped": True, "tail": []}
+        self.plog(pid, "build: " + cmd[:300])
+        env = self._deps_env(pid, rec, int(rec.get("port") or 0))
+        try:
+            proc = subprocess.run(["bash", "-lc", cmd], cwd=self.dir(pid),
+                                  env=env, capture_output=True, timeout=BUILD_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            out = {"ok": False, "phase": "BUILD_FAILED", "tail": ["timeout"]}
+            rec["last_build"] = dict(out, at=_now())
+            self._save()
+            self.plog(pid, f"build timed out after {BUILD_TIMEOUT}s", "ERROR")
+            return out
+        raw = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        tail = [ln for ln in raw.strip().splitlines() if ln.strip()][-20:]
+        ok = proc.returncode == 0
+        rec["last_build"] = {"ok": ok, "phase": "" if ok else "BUILD_FAILED",
+                             "code": proc.returncode, "at": _now(), "cmd": cmd}
+        self._save()
+        for line in tail[-8:]:
+            self.plog(pid, "build: " + line[:300], "OUT" if ok else "ERROR")
+        if ok:
+            self.plog(pid, "build ready")
+        else:
+            self.plog(pid, f"build failed (code {proc.returncode})", "ERROR")
+        return {"ok": ok, "code": proc.returncode, "tail": tail}
+
     def start(self, pid: str) -> dict:
+        rec = self._find(pid)
+        if not rec:
+            raise ValueError("unknown project")
+        rec["desired_state"] = "running"
+        if rec.get("runtime", "static") == "static":
+            self._save()
+            return self.get(pid)
         wait = self.backoff_remaining(pid)
         if wait > 0:
             self.plog(pid, f"crash loop · backing off {wait}s", "WARN")
             return {"id": pid, "status": "BACKOFF", "retry_in": wait}
-        rec = self._find(pid)
-        if not rec:
-            raise ValueError("unknown project")
-        if rec.get("runtime", "static") == "static":
-            return self.get(pid)
         proc = self.procs.get(pid)
         if proc and proc.poll() is None:
+            self._save()
             return self.get(pid)
-        port = self.port(pid)
-        env = project_env(pid, rec, self.dir(pid), port)
         os.makedirs(self.dir(pid), exist_ok=True)
-        # Render wipes the disk on every deploy, so a requirements.txt means
-        # the dependency tree has to be rebuilt before the process starts
+
+        # Build first. A failed build is a failed deploy, not a process that
+        # starts and then dies with an import error three seconds later.
+        build = self.run_build(pid)
+        if not build.get("ok"):
+            self._save()
+            out = self.get(pid)
+            out["status"] = "BUILD_FAILED"
+            out["error"] = "build failed"
+            return out
+
+        # Requirements are rebuilt whenever the file changes. install_deps()
+        # already skips an unchanged digest, so this is cheap on every start
+        # and correct after an edit, which the old directory check was not.
         req = self.path(pid, "requirements.txt")
-        if os.path.isfile(req) and not os.path.isdir(self.path(pid, DEPS_DIR)):
+        if os.path.isfile(req):
             try:
-                self.install_deps(pid)
+                deps = self.install_deps(pid)
             except Exception as e:
-                self.plog(pid, f"dependency install failed: {e}", "WARN")
-        deps = self.path(pid, DEPS_DIR)
-        if os.path.isdir(deps):
-            env["PYTHONPATH"] = deps
-        main = self.path(pid, "main.py")
-        if not os.path.exists(main):
-            open(main, "w").write(PY_MAIN if rec.get("runtime") == "python" else WORKER_MAIN)
+                deps = {"ok": False, "tail": [str(e)]}
+            if not deps.get("ok"):
+                rec["last_build"] = {"ok": False, "phase": "DEPS_FAILED",
+                                     "at": _now(), "tail": deps.get("tail") or []}
+                self._save()
+                out = self.get(pid)
+                out["status"] = "DEPS_FAILED"
+                out["error"] = "dependency install failed"
+                return out
+
+        port = self.port(pid)
+        env = self._deps_env(pid, rec, port)
+        entry = self._entry(rec)
+        target = self.path(pid, entry)
+        if not os.path.exists(target):
+            if entry == "main.py":
+                open(target, "w").write(PY_MAIN if rec.get("runtime") == "python" else WORKER_MAIN)
+            else:
+                rec["last_build"] = {"ok": False, "phase": "ERROR", "at": _now(),
+                                     "tail": [f"entry point {entry} not found"]}
+                self._save()
+                self.plog(pid, f"entry point {entry} not found", "ERROR")
+                out = self.get(pid)
+                out["status"] = "ERROR"
+                out["error"] = f"entry point {entry} not found"
+                return out
+        python = self._interpreter(rec)
+        start_cmd = str(rec.get("start_cmd") or rec.get("cmd") or "").strip()
+        argv = ["bash", "-lc", start_cmd] if start_cmd else [python, "-u", target]
         logf = open(self.path(pid, "logs/runtime.log"), "ab", buffering=0)
         proc = subprocess.Popen(
-            [sys.executable, "-u", main], cwd=self.dir(pid), env=env,
+            argv, cwd=self.dir(pid), env=env,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, bufsize=0, close_fds=True,
             start_new_session=True)
         self.crashes.setdefault(pid, []).append(time.time())
         self.procs[pid] = proc
         self.started[pid] = time.time()
-        self.plog(pid, f"started pid {proc.pid} on port {port}")
+        self.exits.pop(pid, None)
+        rec["last_build"] = {"ok": True, "at": _now(), "cmd": start_cmd or entry}
+        self._save()
+        self._save_pids()
+        self.plog(pid, f"started pid {proc.pid} on port {port}" +
+                  (f" · {start_cmd[:120]}" if start_cmd else f" · {entry}"))
         threading.Thread(target=self._pump, args=(pid, proc, logf),
                          daemon=True).start()
-        if rec.get("runtime") == "python":
+        if rec.get("runtime") == "python" and not start_cmd:
             threading.Thread(target=self._wait_http, args=(pid, port),
                              daemon=True).start()
         return self.get(pid)
@@ -763,6 +964,10 @@ class Manager:
             pass
 
     def _wait_http(self, pid: str, port: int):
+        rec = self._find(pid) or {}
+        path = str(rec.get("health_path") or "/health") or "/health"
+        if not path.startswith("/"):
+            path = "/" + path
         for _ in range(40):
             time.sleep(0.5)
             proc = self.procs.get(pid)
@@ -770,33 +975,71 @@ class Manager:
                 return
             try:
                 with urllib.request.urlopen(
-                        f"http://127.0.0.1:{port}/health", timeout=2) as r:
+                        f"http://127.0.0.1:{port}{path}", timeout=2) as r:
                     if r.status < 500:
-                        self.plog(pid, f"healthy on :{port}")
+                        self.plog(pid, f"healthy on :{port}{path}")
                         return
+            except urllib.error.HTTPError as e:
+                if e.code < 500:
+                    self.plog(pid, f"answering on :{port}{path} ({e.code})")
+                    return
             except Exception:
                 continue
-        self.plog(pid, "no /health response after 20s", "WARN")
+        self.plog(pid, f"no {path} response after 20s", "WARN")
 
     def stop(self, pid: str) -> dict:
+        rec = self._find(pid)
+        if rec:
+            # Stop must stick. The old supervisor only looked at autostart and
+            # brought the process back twenty seconds later, so the button
+            # looked like it did nothing.
+            rec["desired_state"] = "stopped"
+            self._save()
         proc = self.procs.get(pid)
         if not proc:
+            self._save_pids()
             return self.get(pid) or {}
         # Kill the process group, not the wrapper: the app's children would
         # otherwise survive and keep polling against the same token.
         self.kill_group(pid)
         self.procs.pop(pid, None)
         self.plog(pid, "stopped by request")
+        self._save_pids()
         return self.get(pid)
 
     def restart(self, pid: str) -> dict:
+        rec = self._find(pid)
+        if rec:
+            rec["desired_state"] = "running"
+            self._save()
+        # Pressing Restart is a human saying "try again now"; a crash budget
+        # collected by an earlier loop must not make the button look dead.
+        self.crashes.pop(pid, None)
         self.stop(pid)
         time.sleep(0.3)
         return self.start(pid)
 
     def health_check(self, pid: str, rec: dict) -> bool:
-        """A live process can still be wedged; ask its health path."""
-        if rec.get("runtime") != "python":
+        """A live process can still be wedged; ask its health path.
+
+        A worker has no port, so its liveness proof is a heartbeat file the
+        process touches. Both checks are honoured when both are configured.
+        """
+        runtime = rec.get("runtime")
+        heart = str(rec.get("heartbeat_file") or "").strip()
+        if heart:
+            target = self.path(pid, heart)
+            try:
+                age = time.time() - os.path.getmtime(target)
+            except OSError:
+                return False
+            if age > max(30, int(rec.get("stall_s") or 900)):
+                return False
+        if runtime != "python":
+            return True
+        # A python app gets a grace window to bind and migrate. Checking one
+        # second after spawn restarts apps that were still booting.
+        if time.time() - float(self.started.get(pid) or 0) < 30:
             return True
         path = str(rec.get("health_path") or "")
         if not path:
@@ -809,18 +1052,85 @@ class Manager:
             with urllib.request.urlopen(req, timeout=5) as r:
                 r.read(512)
                 return r.status < 500
+        except urllib.error.HTTPError as e:
+            # 404/401/403 means the app is listening and routing; only 5xx is
+            # the app saying it is broken.
+            return e.code < 500
         except Exception:
             return False
+
+    def _should_restart(self, pid: str, rec: dict) -> bool:
+        policy = str(rec.get("restart_policy") or "always")
+        if policy == "never":
+            return False
+        if policy == "on-failure":
+            last = self.exits.get(pid) or {}
+            return last.get("code") not in (None, 0)
+        return True
+
+    def _run_schedule_action(self, pid: str, rec: dict, action: str) -> None:
+        if action == "start":
+            self.start(pid)
+        elif action == "stop":
+            self.stop(pid)
+        elif action == "restart":
+            self.restart(pid)
+        elif action == "ping":
+            ok = self.health_check(pid, rec)
+            self.plog(pid, "schedule ping · " + ("healthy" if ok else "failed"),
+                      "INFO" if ok else "WARN")
+
+    def _schedule_tick(self, rec: dict, now: float) -> None:
+        rows = rec.get("schedule") or []
+        if not isinstance(rows, list) or not rows:
+            return
+        changed = False
+        pid = rec.get("id")
+        for entry in rows:
+            if not isinstance(entry, dict) or not entry.get("enabled", True):
+                continue
+            due = False
+            if entry.get("every"):
+                try:
+                    due = now - float(entry.get("last") or 0) >= int(entry["every"])
+                except (TypeError, ValueError):
+                    due = False
+            elif entry.get("at"):
+                try:
+                    hh, mm = [int(x) for x in str(entry["at"]).split(":", 1)]
+                    lt = time.localtime(now)
+                    due = ((lt.tm_hour * 60 + lt.tm_min) >= hh * 60 + mm
+                           and time.strftime("%Y-%m-%d", lt)
+                           != time.strftime("%Y-%m-%d", time.localtime(float(entry.get("last") or 0)))
+                           if entry.get("last") else True)
+                except Exception:
+                    due = False
+            if not due:
+                continue
+            action = str(entry.get("action") or "restart")
+            try:
+                self._run_schedule_action(pid, rec, action)
+                self.plog(pid, f"schedule: {action}")
+            except Exception as e:
+                self.plog(pid, f"schedule {action} failed: {e}", "ERROR")
+            entry["last"] = int(now)
+            changed = True
+        if changed:
+            self._save()
 
     def supervise(self, interval: int = 20):
         while True:
             time.sleep(interval)
             try:
+                now = time.time()
                 for rec in self._projects():
                     pid = rec.get("id")
                     if not pid or rec.get("runtime") == "static":
                         continue
+                    self._schedule_tick(rec, now)
                     if not rec.get("autostart"):
+                        continue
+                    if str(rec.get("desired_state") or "running") == "stopped":
                         continue
                     proc = self.procs.get(pid)
                     if proc is not None and proc.poll() is None:
@@ -833,10 +1143,26 @@ class Manager:
                             if n >= 3:
                                 self.health_misses.pop(pid, None)
                                 self.plog(pid, "unhealthy · restarting", "WARN")
-                                self.kill(pid)
+                                self.kill(pid, keep_desired=True)
                         continue
                     self.health_misses.pop(pid, None)
                     if proc is None or proc.poll() is not None:
+                        lb = rec.get("last_build") or {}
+                        if lb and lb.get("ok") is False and lb.get("phase") in (
+                                "BUILD_FAILED", "DEPS_FAILED", "ERROR"):
+                            if pid not in self._restart_logged:
+                                self._restart_logged.add(pid)
+                                self.plog(pid, "deploy failed (" + str(lb.get("phase"))
+                                          + ") · fix it and press Start", "WARN")
+                            continue
+                        if not self._should_restart(pid, rec):
+                            if pid not in self._restart_logged:
+                                self._restart_logged.add(pid)
+                                self.plog(pid, "restart policy is "
+                                          + str(rec.get("restart_policy") or "always")
+                                          + " · not restarting")
+                            continue
+                        self._restart_logged.discard(pid)
                         wait = self.backoff_remaining(pid)
                         if wait > 0:
                             continue          # crash loop: stay quiet and wait
@@ -849,6 +1175,60 @@ class Manager:
                             self.plog(pid, f"supervisor restart failed: {e}", "ERROR")
             except Exception as e:
                 self.log(f"supervisor error: {e}", "ERROR")
+
+    # ------------------------------------------------------------ adoption
+
+    def _save_pids(self) -> None:
+        """Remember which OS pid belongs to which project.
+
+        The agent re-execs itself to load new code. Without this map the new
+        process would see no children, assume every autostart project is dead,
+        and start a second copy on the same port.
+        """
+        rows = {}
+        for pid, proc in list(self.procs.items()):
+            try:
+                if proc.poll() is None:
+                    rows[pid] = {"os_pid": int(proc.pid),
+                                 "port": self.ports.get(pid),
+                                 "started": int(self.started.get(pid) or time.time())}
+            except Exception:
+                continue
+        try:
+            os.makedirs(os.path.dirname(self.pidfile), exist_ok=True)
+            with open(self.pidfile, "w") as f:
+                json.dump(rows, f)
+        except OSError:
+            pass
+
+    def _reattach(self) -> None:
+        try:
+            with open(self.pidfile) as f:
+                rows = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(rows, dict):
+            return
+        for pid, row in rows.items():
+            if not isinstance(row, dict):
+                continue
+            rec = self._find(pid)
+            if not rec or rec.get("runtime") == "static":
+                continue
+            try:
+                os_pid = int(row.get("os_pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            marker = self.path(pid, self._entry(rec))
+            proc = AttachedProc(os_pid, marker)
+            if proc.poll() is not None:
+                continue
+            self.procs[pid] = proc
+            if row.get("port"):
+                self.ports[pid] = int(row["port"])
+            self.started[pid] = int(row.get("started") or time.time())
+            self.plog(pid, f"adopted pid {os_pid} after supervisor restart")
+        self._save_pids()
 
     # ------------------------------------------------------------ files
 
@@ -1011,7 +1391,9 @@ class Manager:
             self.plog(pid, "dependencies unchanged · skipping pip")
             return {"ok": True, "skipped": True, "tail": []}
         self.plog(pid, "installing dependencies")
-        cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir",
+        rec = self._find(pid) or {}
+        python = self._interpreter(rec)
+        cmd = [python, "-m", "pip", "install", "--no-cache-dir",
                "--disable-pip-version-check", "--target", deps, "-r", req]
         try:
             proc = subprocess.run(cmd, cwd=self.dir(pid), capture_output=True,
@@ -1030,6 +1412,62 @@ class Manager:
         for line in tail[-5:]:
             self.plog(pid, "pip: " + line[:300], "OUT")
         return {"ok": ok, "code": proc.returncode, "tail": tail}
+
+    def deps_info(self, pid: str) -> dict:
+        """What the Dependencies card needs, without running pip."""
+        rec = self._find(pid)
+        if not rec:
+            raise ValueError("unknown project")
+        req = self.path(pid, "requirements.txt")
+        deps = self.path(pid, DEPS_DIR)
+        present = os.path.isfile(req)
+        digest = ""
+        if present:
+            with open(req, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        stamp = os.path.join(deps, ".nexora-requirements.sha256")
+        installed = ""
+        stamp_at = 0
+        with suppress(OSError):
+            installed = open(stamp).read().strip()
+            stamp_at = int(os.path.getmtime(stamp))
+        packages = []
+        if os.path.isdir(deps):
+            with suppress(OSError):
+                for name in sorted(os.listdir(deps)):
+                    if name.endswith((".dist-info", ".egg-info")):
+                        packages.append(name.rsplit("-", 1)[0])
+        wanted = []
+        if present:
+            with suppress(OSError):
+                for line in open(req, encoding="utf-8", errors="replace"):
+                    line = line.split("#", 1)[0].strip()
+                    if not line or line.startswith("-"):
+                        continue
+                    name = re.split(r"[<>=!~\[ ;]", line, 1)[0].strip()
+                    if name:
+                        wanted.append(name.lower())
+        have = {p.lower() for p in packages}
+        added = [w for w in wanted if w not in have]
+        ready = (not present) or (bool(installed) and installed == digest)
+        if not present:
+            detail = "No requirements.txt — nothing to install"
+        elif ready:
+            detail = "Dependencies installed from requirements.txt"
+        elif installed:
+            detail = "requirements.txt changed since the last install"
+        else:
+            detail = "requirements.txt present — install it before starting"
+        return {"id": pid, "requirements": present, "digest": digest[:16],
+                "installed": bool(installed and installed == digest),
+                "stale": bool(present and installed != digest),
+                "ready": ready, "supported": True, "detail": detail,
+                "count": len(packages), "packages": packages[:200],
+                "python": self._interpreter(rec),
+                "stamp": {"at": stamp_at, "digest": installed[:16]},
+                "dir": DEPS_DIR,
+                "diff": {"added": added[:100], "removed": [], "changed": []},
+                "last_build": rec.get("last_build") or {}}
 
     def read_file(self, pid: str, rel: str):
         target = self.path(pid, rel)
