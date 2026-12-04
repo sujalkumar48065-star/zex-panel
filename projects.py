@@ -1436,7 +1436,8 @@ class Manager:
             with suppress(OSError):
                 for name in sorted(os.listdir(deps)):
                     if name.endswith((".dist-info", ".egg-info")):
-                        packages.append(name.rsplit("-", 1)[0])
+                        base = name.rsplit(".", 1)[0]          # idna-3.10
+                        packages.append(base.split("-", 1)[0])  # idna
         wanted = []
         if present:
             with suppress(OSError):

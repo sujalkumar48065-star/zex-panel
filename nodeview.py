@@ -182,8 +182,10 @@ class RemoteProjects:
 
     def update(self, pid: str, body: dict) -> dict:
         payload = {"action": "update", "id": pid}
-        for k in ("name", "entry", "cmd", "autostart", "python", "health_path",
-                  "heartbeat_file", "restart_policy", "stall_s", "schedule", "port"):
+        for k in ("name", "note", "region", "entry", "cmd", "start_cmd",
+                  "build_cmd", "autostart", "public", "python", "health_path",
+                  "heartbeat_file", "restart_policy", "stall_s", "schedule",
+                  "port"):
             if k in body:
                 payload[k] = body[k]
         if isinstance(body.get("env"), dict):
