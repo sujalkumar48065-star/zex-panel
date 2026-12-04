@@ -174,6 +174,14 @@ class RemoteProjects:
             "restart_policy": body.get("restart_policy") or "always",
             "stall_s": body.get("stall_s") or 900,
             "schedule": body.get("schedule") or [],
+            # The create form and the API send the same runtime fields the
+            # drawer saves later; dropping them here made a project look
+            # created but run with an empty build/start command.
+            "build_cmd": body.get("build_cmd") or "",
+            "start_cmd": body.get("start_cmd") or "",
+            "note": body.get("note") or "",
+            "region": body.get("region") or "",
+            "public": bool(body.get("public", True)),
         }
         if body.get("port"):
             payload["port"] = int(body["port"])
