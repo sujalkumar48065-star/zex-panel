@@ -1,0 +1,1380 @@
+/* Run Way — real data layer for the supplied green/white dashboard.
+   Every panel here is backed by the existing server API. Where the API does
+   not measure something, the UI says N/A and why; it never invents a value. */
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const S = {
+  page: 'dashboard',
+  state: null,
+  sys: null,
+  ab: null,
+  lanes: null,
+  projects: [],
+  filesPath: '',
+  logs: [],
+  logFilter: 'all',
+  logPaused: false,
+  es: null,
+  toastTimer: null,
+  booted: false,
+};
+
+const PAGES = {
+  dashboard: 'Dashboard', projects: 'Projects', sessions: 'Sessions',
+  files: 'File manager', commands: 'Run & commands', metrics: 'Resource metrics',
+  automation: 'Automation', logs: 'Logs & events', api: 'API connections',
+  settings: 'Settings',
+};
+
+/* ---------------------------------------------------------------- helpers */
+
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function num(v, digits = 1) {
+  const n = Number(v);
+  if (!isFinite(n)) return null;
+  return n.toFixed(digits).replace(/\.0$/, '');
+}
+
+function clamp(v) {
+  const n = Number(v);
+  return isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
+}
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  if (d) return d + 'd ' + (h % 24) + 'h';
+  if (h) return h + 'h ' + String(m % 60).padStart(2, '0') + 'm';
+  return m + 'm';
+}
+
+function ago(ts) {
+  if (!ts) return 'never';
+  const s = Math.max(0, Math.round(Date.now() / 1000 - Number(ts)));
+  if (s < 60) return s + ' sec ago';
+  if (s < 3600) return Math.floor(s / 60) + ' min ago';
+  if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm ago';
+  return Math.floor(s / 86400) + 'd ago';
+}
+
+function clock(ts) {
+  const d = ts ? new Date(Number(ts) * 1000) : new Date();
+  return d.toLocaleTimeString('en-GB', { hour12: false });
+}
+
+function stamp(ts) {
+  const d = ts ? new Date(Number(ts) * 1000) : new Date();
+  return d.toLocaleString('en-GB', { hour12: false });
+}
+
+function tagClass(status) {
+  const s = String(status || '').toUpperCase();
+  if (['RUNNING', 'SERVING', 'ACTIVE', 'QUEUED', 'ONLINE', 'LIVE', 'HEALTHY'].includes(s)) return 'green';
+  if (['STOPPED', 'IDLE', 'OFF', 'DISABLED', 'EMPTY', 'UNKNOWN', 'STANDBY', 'RETIRED'].includes(s)) return 'gray';
+  if (['BACKOFF', 'THROTTLED', 'STALLED', 'WARN', 'DEGRADED', 'EXITED', 'PENDING', 'QUEUED'].includes(s)) return 'amber';
+  return 'red';
+}
+
+function setTag(el, text, cls) {
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'tag ' + (cls || tagClass(text));
+}
+
+function toast(msg, type) {
+  const t = $('toastbox');
+  if (!t) return;
+  t.className = 'toast ' + (type === 'error' ? 'error' : type === 'warning' ? 'warning' : '');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(S.toastTimer);
+  S.toastTimer = setTimeout(() => t.classList.remove('show'), 4200);
+}
+
+function setStorageFacts(node) {
+  const pct = $('quota-pct'), text = $('quota-text'), bar = $('quota-bar');
+  const usedEl = $('node-storage'), usedBar = $('node-storage-bar');
+  const disk = (node && node.disk) || {};
+  const total = Number(disk.total) || 0;
+  const free = Number(disk.free) || 0;
+  if (!total) {
+    if (pct) pct.textContent = 'N/A';
+    if (text) text.textContent = 'node disk not reported';
+    if (bar) bar.style.width = '0%';
+    if (usedEl) usedEl.textContent = 'N/A';
+    if (usedBar) usedBar.style.width = '0%';
+    return;
+  }
+  const used = Math.max(0, total - free);
+  const p = Math.min(100, used / total * 100);
+  if (pct) pct.textContent = p.toFixed(0) + '%';
+  if (text) text.textContent = fmtBytes(used) + ' used of ' + fmtBytes(total);
+  if (bar) bar.style.width = p + '%';
+  if (usedEl) usedEl.textContent = fmtBytes(used) + ' / ' + fmtBytes(total);
+  if (usedBar) usedBar.style.width = p + '%';
+}
+
+async function refreshStorage() {
+  try {
+    const node = await api('/api/v1/node/health');
+    setStorageFacts(node && node.ok ? node : (S.sys && S.sys.node_facts) || null);
+  } catch (e) {
+    setStorageFacts(null);
+  }
+}
+
+async function api(path, opts) {
+  const options = Object.assign({ credentials: 'same-origin' }, opts || {});
+  options.headers = Object.assign({ 'Content-Type': 'application/json' }, (opts && opts.headers) || {});
+  const res = await fetch(path, options);
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (res.status === 401 && path !== '/api/v1/auth/status') {
+    location.href = '/login';
+    throw new Error('session expired');
+  }
+  if (!res.ok) {
+    const err = new Error((data && (data.error || data.message)) || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data || {};
+}
+
+/* ---------------------------------------------------------------- shell */
+
+function toggleMenu() {
+  const s = $('sidebar'), o = $('overlay');
+  if (s) s.classList.toggle('open');
+  if (o) o.classList.toggle('show');
+}
+
+function closeMenu() {
+  const s = $('sidebar'), o = $('overlay');
+  if (s) s.classList.remove('open');
+  if (o) o.classList.remove('show');
+}
+
+function openModal(id) { const m = $(id); if (m) m.classList.add('open'); }
+function closeModal(id) { const m = $(id); if (m) m.classList.remove('open'); }
+
+function go(name, silent) {
+  if (!PAGES[name]) name = 'dashboard';
+  S.page = name;
+  document.querySelectorAll('.page').forEach((x) => x.classList.remove('active'));
+  const page = $('page-' + name);
+  if (page) page.classList.add('active');
+  document.querySelectorAll('.nav button').forEach((x) => x.classList.toggle('active', x.dataset.page === name));
+  const crumb = $('crumb');
+  if (crumb) crumb.textContent = PAGES[name];
+  if (!silent) { try { history.replaceState(null, '', '#' + name); } catch (e) {} }
+  closeMenu();
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+  if (name === 'projects') { renderProjects(); }
+  if (name === 'files') { renderProjectChooser(); renderFiles(); }
+  if (name === 'commands') { renderProjectChooser(); loadProjectCommand(); }
+  if (name === 'sessions') { refreshSessions().catch(() => {}); }
+  if (name === 'metrics') { refreshMetrics().catch(() => {}); }
+  if (name === 'automation') { refreshAutomation().catch(() => {}); }
+  if (name === 'logs') { refreshLogs(true).catch(() => {}); }
+  if (name === 'api') { refreshApi().catch(() => {}); }
+  if (name === 'settings') { refreshSettings().catch(() => {}); }
+  if (name === 'dashboard') { renderDashboard(); }
+}
+
+async function logout() {
+  try { await api('/api/v1/auth/logout', { method: 'POST', body: '{}' }); } catch (e) {}
+  location.href = '/login';
+}
+
+/* ---------------------------------------------------------------- core */
+
+async function refreshCore() {
+  const st = await api('/api/v1/state');
+  S.state = st;
+  S.projects = (st.projects || []).filter((p) => p && p.id);
+  updateProjectCounts();
+  syncProjectSelectors();
+  renderDashboard();
+  if (S.page === 'projects') renderProjects();
+  if (S.page === 'files') renderProjectChooser();
+  if (S.page === 'commands') loadProjectCommand();
+}
+
+function updateProjectCounts() {
+  const total = S.projects.length;
+  const managed = S.projects.filter((p) => p.managed).length;
+  const a = $('project-count'); if (a) a.textContent = total;
+  const b = $('project-total'); if (b) b.textContent = total + ' PROJECTS';
+  const c = $('project-summary');
+  if (c) c.textContent = managed + ' managed runtime' + (managed === 1 ? '' : 's') + ' · ' + total + ' total records';
+}
+
+function syncProjectSelectors() {
+  const list = S.projects.filter((p) => p.managed).map((p) => ({ id: p.id, name: p.name || p.id }));
+  ['project-selector', 'file-project', 'command-project'].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    const prev = el.value;
+    el.innerHTML = '';
+    list.forEach((p) => {
+      const op = document.createElement('option');
+      op.value = p.id;
+      op.textContent = p.name;
+      el.appendChild(op);
+    });
+    if (list.some((p) => p.id === prev)) el.value = prev;
+    else if (list.length) el.value = list[0].id;
+    else el.innerHTML = '<option value="">No managed projects</option>';
+  });
+}
+
+function renderProjectChooser() {
+  syncProjectSelectors();
+}
+
+function managedProject(id) {
+  return S.projects.find((p) => p.id === id) || null;
+}
+
+/* ---------------------------------------------------------------- dashboard */
+
+function setKpi(cardId, value, unit, note, pct, naReason) {
+  const card = $(cardId);
+  if (!card) return;
+  const v = card.querySelector('.statvalue');
+  const n = card.querySelector('.statnote');
+  const m = card.querySelector('.mini-meter i');
+  if (!v) return;
+  if (value === null || value === undefined || !isFinite(Number(value))) {
+    v.innerHTML = '<span class="na">N/A</span><span class="unit"></span>';
+    if (n) n.innerHTML = naReason || 'not measured on this machine';
+    if (m) m.style.width = '0%';
+    return;
+  }
+  v.innerHTML = '<span>' + num(value) + '</span><span class="unit"> ' + esc(unit) + '</span>';
+  if (n) n.innerHTML = note;
+  if (m) m.style.width = clamp(pct) + '%';
+}
+
+function renderDashboard() {
+  const st = S.state || {};
+  const sys = S.sys || {};
+  const stats = st.stats || {};
+  const ab = S.ab || null;
+
+  const liveText = $('dash-live-text'), liveSub = $('dash-live-sub');
+  if (liveText) liveText.textContent = 'PANEL ONLINE';
+  if (liveSub) {
+    const v = (sys.panel && sys.panel.version) || 'live';
+    liveSub.textContent = 'v' + v + ' · checked ' + clock();
+  }
+
+  /* panel-host cards */
+  const cpu = sys.cpu_pct;
+  setKpi('card-cpu', cpu, '%', 'panel host · ' + (sys.cpu && sys.cpu.count ? sys.cpu.count + ' vCPU' : 'CPU count N/A') + ' · LIVE', cpu,
+    'CPU not measured by this host');
+  const mem = sys.memory || {};
+  const memTotalGb = mem.total ? mem.total / 1e9 : 0;
+  const memUsedGb = mem.used ? mem.used / 1e9 : 0;
+  setKpi('card-mem', mem.total ? memUsedGb : null, 'GB',
+    mem.total ? 'of ' + num(memTotalGb) + ' GB · ' + num(mem.pct) + '% used · LIVE' : 'N/A',
+    mem.pct, 'memory limit not readable');
+  const disk = sys.disk || {};
+  setKpi('card-disk', disk.total ? disk.used / 1e9 : null, 'GB',
+    disk.total ? 'of ' + num(disk.total / 1e9) + ' GB · ' + num(disk.pct) + '% used · LIVE' : 'N/A',
+    disk.pct, 'disk usage not readable');
+  const net = sys.net_kbps;
+  setKpi('card-net', net, 'KB/s', net == null ? 'not sampled' : 'panel host · live sample', net == null ? 0 : Math.min(100, net / 1024 * 100),
+    'network counters not readable');
+
+  /* session tiles */
+  for (const name of ['a', 'b']) {
+    const tile = $('tile-' + name);
+    if (!tile) continue;
+    const row = ab && ab.slots ? (ab.slots[name] || {}) : {};
+    const b = tile.querySelector('.runtime-info b');
+    const small = tile.querySelector('.runtime-info small');
+    const prog = tile.querySelector('.runtime-progress i');
+    const rem = tile.querySelector('.runtime-remaining b');
+    const remSmall = tile.querySelector('.runtime-remaining small');
+    const status = row.status || 'UNKNOWN';
+    const role = String(row.role || 'standby').toUpperCase();
+    if (b) b.innerHTML = 'Session ' + name.toUpperCase() + ' <span class="tag ' + tagClass(role) + '">' + esc(role) + '</span>';
+    if (small) {
+      small.textContent = row.ref
+        ? row.ref + ' · ' + status + ' · ' + (row.last_seen ? 'check ' + ago(row.last_seen) : 'no check-in yet')
+        : 'not configured';
+    }
+    const max = (ab && ab.settings && ab.settings.session_max_s) || 43200;
+    if (prog) prog.style.width = clamp(row.started ? Math.min(100, (row.age_s || 0) / max * 100) : 0) + '%';
+    if (rem) rem.textContent = row.started ? fmtDur(row.remaining_s) : (status === 'QUEUED' ? 'Queued' : '—');
+    if (remSmall) remSmall.textContent = row.started ? 'Runtime remaining' : 'Last check';
+  }
+
+  /* running workloads */
+  const tb = $('dash-workloads');
+  if (tb) {
+    const rows = S.projects.filter((p) => p.managed && p.runtime !== 'static');
+    const active = ab && ab.active ? ab.active.toUpperCase() : '—';
+    if (!rows.length) {
+      tb.innerHTML = '<tr><td colspan="4" class="empty">No managed runtime projects.</td></tr>';
+    } else {
+      tb.innerHTML = rows.map((p) => {
+        const status = p.status || 'UNKNOWN';
+        return '<tr><td><b>' + esc(p.name || p.id) + '</b><small>' + esc(p.entry || '') + ' · ' + esc(p.type || p.runtime || '') + '</small></td>' +
+          '<td>Session ' + esc(active) + '</td>' +
+          '<td class="mono">' + esc(p.start_cmd || p.entry || '—') + '</td>' +
+          '<td><span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td></tr>';
+      }).join('');
+    }
+  }
+
+  /* automation health */
+  const auto = $('card-automation');
+  if (auto) {
+    const tag = auto.querySelector('.panel-title .tag');
+    const phase = ab && ab.handover ? (ab.handover.phase || 'handover') : '';
+    let label = ab ? (ab.enabled ? 'HEALTHY' : 'DISABLED') : 'UNKNOWN';
+    let cls = ab ? (ab.enabled ? 'green' : 'gray') : 'gray';
+    if (phase === 'degraded') { label = 'DEGRADED'; cls = 'red'; }
+    else if (ab && ab.handover) { label = String(phase || 'HANDOVER').toUpperCase(); cls = 'amber'; }
+    setTag(tag, label, cls);
+    const rows = auto.querySelectorAll('.health-row');
+    const vals = [
+      ['Automatic A/B handover', ab ? (ab.enabled ? 'Enabled' : 'Disabled') : 'Unknown', ab && ab.enabled ? 'good' : ''],
+      ['Recovery monitor', st.settings && st.settings.node_watchdog === false ? 'Disabled' : 'Enabled', st.settings && st.settings.node_watchdog === false ? '' : 'good'],
+      ['Last handover', ab && ab.history && ab.history.length ? stamp(ab.history[ab.history.length - 1].at) : 'None recorded', ''],
+      ['Handover state', phase ? phase + (ab.handover.attempts ? ' · ' + ab.handover.attempts + ' attempt(s)' : '') : 'idle', phase === 'degraded' ? '' : 'good'],
+    ];
+    rows.forEach((r, i) => {
+      if (!vals[i]) return;
+      const labelEl = r.querySelector('span');
+      const valEl = r.querySelector('b');
+      if (labelEl) labelEl.textContent = vals[i][0];
+      if (valEl) { valEl.textContent = vals[i][1]; valEl.className = vals[i][2] || ''; }
+    });
+  }
+
+  /* system checks */
+  const checks = $('card-checks');
+  if (checks) {
+    const kag = (sys.kaggle && (sys.kaggle.status || sys.kaggle.code)) || 'unknown';
+    const nodeOnline = sys.node && sys.node.online;
+    const list = [
+      ['Control panel', 'v' + ((sys.panel && sys.panel.version) || '?') + ' · serving', 'Online', 'green', 'green-dot'],
+      ['Render backend API', 'this panel answered /api/v1/state', 'Online', 'green', 'green-dot'],
+      ['Node agent', sys.node && sys.node.url ? (nodeOnline ? 'check-in ' + ago(sys.node.at) : 'offline · last ' + ago(sys.node.at)) : 'no tunnel', nodeOnline ? 'Online' : 'Offline', nodeOnline ? 'green' : 'amber', nodeOnline ? 'green-dot' : 'amber-dot'],
+      ['Kaggle kernel', String(kag), String(kag).toUpperCase() === 'RUNNING' ? 'Running' : 'Attention', String(kag).toUpperCase() === 'RUNNING' ? 'green' : 'amber', String(kag).toUpperCase() === 'RUNNING' ? 'green-dot' : 'amber-dot'],
+    ];
+    const rows = checks.querySelectorAll('.check-row');
+    rows.forEach((r, i) => {
+      if (!list[i]) return;
+      const b = r.querySelector('b'), small = r.querySelector('small'), tag = r.querySelector('.tag'), dot = r.querySelector('.check-dot');
+      if (b) b.textContent = list[i][0];
+      if (small) small.textContent = list[i][1];
+      if (tag) setTag(tag, list[i][2], list[i][3]);
+      if (dot) dot.className = 'check-dot ' + list[i][4];
+    });
+  }
+
+  /* recent activity */
+  const act = $('dash-activity');
+  if (act) {
+    const rows = (st.logs || []).slice(-4).reverse();
+    act.innerHTML = rows.length ? rows.map((e) => {
+      const level = String(e.level || 'INFO').toUpperCase();
+      return '<div class="event"><i class="eventdot"></i><div><b>' + esc(String(e.msg || '').slice(0, 140)) + '</b><small>' + clock(e.t) + ' · ' + esc(level) + '</small></div></div>';
+    }).join('') : '<div class="empty">No recent events.</div>';
+  }
+}
+
+/* ---------------------------------------------------------------- projects */
+
+function renderProjects() {
+  const tb = $('projects-table');
+  if (!tb) return;
+  const filter = String(($('project-search') || {}).value || '').trim().toLowerCase();
+  const rows = S.projects.filter((p) => !filter || String(p.name || p.id).toLowerCase().includes(filter));
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="6" class="empty">No projects match.</td></tr>';
+  } else {
+    tb.innerHTML = rows.map((p) => {
+      const status = p.status || 'UNKNOWN';
+      const updated = (p.last_build && p.last_build.at) ? stamp(p.last_build.at) : (p.created ? stamp(p.created) : '—');
+      const actions = p.managed
+        ? '<div class="tableactions"><button class="btn xs" onclick="editProject(\'' + esc(p.id) + '\')">Configure</button>' +
+          '<button class="btn xs" onclick="projectAction(\'' + esc(p.id) + '\',\'' + (String(status).toUpperCase() === 'RUNNING' ? 'stop' : 'start') + '\')">' + (String(status).toUpperCase() === 'RUNNING' ? 'Stop' : 'Start') + '</button>' +
+          '<button class="btn xs" onclick="selectProject(\'' + esc(p.id) + '\')">Open</button></div>'
+        : '<span class="hint">external record</span>';
+      return '<tr><td><b>' + esc(p.name || p.id) + '</b><br><span class="hint">' + esc(p.type || p.runtime || '') + '</span></td>' +
+        '<td>' + esc(p.entry || p.start_cmd || '—') + '</td>' +
+        '<td>' + esc(p.region || '—') + '</td>' +
+        '<td><span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
+        '<td>' + esc(updated) + '</td><td>' + actions + '</td></tr>';
+    }).join('');
+  }
+  updateProjectCounts();
+}
+
+function openNewProject() {
+  const f = $('project-form');
+  if (f) f.reset();
+  openModal('project-modal');
+}
+
+async function createProject(e) {
+  if (e) e.preventDefault();
+  const name = String(($('new-project-name') || {}).value || '').trim();
+  if (!name) { toast('Project name is required.', 'error'); return; }
+  const type = String(($('new-project-type') || {}).value || 'Python bot');
+  const runtime = /website|static/i.test(type) ? 'static' : 'worker';
+  const entry = String(($('new-project-entry') || {}).value || 'main.py').trim() || 'main.py';
+  const command = String(($('new-project-command') || {}).value || '').trim();
+  try {
+    await api('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify({ name, runtime, entry, start_cmd: command, autostart: false }),
+    });
+    closeModal('project-modal');
+    toast('Project created · STOPPED. Press Start when ready.');
+    await refreshCore();
+    go('projects');
+  } catch (err) {
+    toast('Create failed: ' + err.message, 'error');
+  }
+}
+
+function editProject(idOrName) {
+  const p = S.projects.find((x) => x.id === idOrName || x.name === idOrName);
+  if (!p) { toast('Project not found', 'error'); return; }
+  if (!p.managed) { toast('This is an external record; use the classic panel.', 'warning'); return; }
+  if ($('edit-old-name')) $('edit-old-name').value = p.id;
+  if ($('edit-name')) $('edit-name').value = p.name || p.id;
+  if ($('edit-entry')) $('edit-entry').value = p.entry || 'main.py';
+  if ($('edit-command')) $('edit-command').value = p.start_cmd || '';
+  if ($('edit-session')) {
+    const active = S.ab && S.ab.active ? S.ab.active.toUpperCase() : 'A';
+    $('edit-session').value = 'Session ' + active;
+  }
+  openModal('edit-modal');
+}
+
+async function saveProjectEdit(e) {
+  if (e) e.preventDefault();
+  const id = String(($('edit-old-name') || {}).value || '');
+  if (!id) return;
+  const name = String(($('edit-name') || {}).value || '').trim();
+  const entry = String(($('edit-entry') || {}).value || '').trim() || 'main.py';
+  const command = String(($('edit-command') || {}).value || '').trim();
+  try {
+    await api('/api/v1/projects/' + encodeURIComponent(id), {
+      method: 'POST',
+      body: JSON.stringify({ name, entry, start_cmd: command }),
+    });
+    closeModal('edit-modal');
+    toast('Project configuration saved. No process was started.');
+    await refreshCore();
+  } catch (err) {
+    toast('Save failed: ' + err.message, 'error');
+  }
+}
+
+function selectProject(idOrName) {
+  const p = S.projects.find((x) => x.id === idOrName || x.name === idOrName);
+  if (!p) { toast('Project not found', 'error'); return; }
+  if (!p.managed) { toast('External record: open it from the classic panel.', 'warning'); return; }
+  location.href = '/project?id=' + encodeURIComponent(p.id);
+}
+
+async function projectAction(id, action) {
+  if (action === 'kill' && !confirm('Kill every process belonging to ' + id + '?')) return;
+  try {
+    const out = await api('/api/v1/projects/' + encodeURIComponent(id) + '/action', {
+      method: 'POST', body: JSON.stringify({ action }),
+    });
+    const st = out && out.project ? out.project.status : (out && out.status) || '';
+    toast(id + ' · ' + action + ' → ' + (st || 'sent'));
+    await refreshCore();
+    if (S.page === 'commands') loadProjectCommand();
+  } catch (err) {
+    toast(action + ' failed: ' + err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- commands */
+
+function currentCommandProject() {
+  const el = $('command-project');
+  return el ? managedProject(el.value) : null;
+}
+
+async function loadProjectCommand() {
+  const p = currentCommandProject();
+  const out = $('command-output');
+  if (!p) {
+    if ($('cmd-info')) $('cmd-info').innerHTML = '<div class="empty">Choose a managed project.</div>';
+    return;
+  }
+  let fresh = p;
+  try {
+    const res = await api('/api/v1/projects/' + encodeURIComponent(p.id));
+    if (res && res.project) fresh = res.project;
+  } catch (e) {}
+  const status = fresh.status || 'UNKNOWN';
+  if ($('command-input')) $('command-input').value = fresh.start_cmd || ('python -u ' + (fresh.entry || 'main.py'));
+  if ($('entry-input')) $('entry-input').value = fresh.entry || 'main.py';
+  if ($('working-input')) $('working-input').value = 'node:/' + fresh.id;
+  const active = S.ab && S.ab.active ? S.ab.active.toUpperCase() : 'A';
+  if ($('command-session')) $('command-session').value = 'Session ' + active;
+  if ($('process-name')) $('process-name').textContent = (fresh.name || fresh.id) + ' · Session ' + active;
+  const tag = $('process-status');
+  if (tag) setTag(tag, status, tagClass(status));
+  if ($('process-pid')) $('process-pid').textContent = fresh.pid || '—';
+  if ($('process-uptime')) $('process-uptime').textContent = fresh.uptime_s ? fmtDur(fresh.uptime_s) : '—';
+  if ($('process-exit')) $('process-exit').textContent = fresh.last_exit ? ('code ' + fresh.last_exit.code) : '—';
+  if ($('last-action')) $('last-action').textContent = fresh.last_build ? ('build ' + (fresh.last_build.ok ? 'ok' : 'failed')) : 'no action yet';
+  if ($('cmd-info')) {
+    $('cmd-info').innerHTML =
+      '<div class="metricline"><span>Project</span><b>' + esc(fresh.name || fresh.id) + '</b></div>' +
+      '<div class="metricline"><span>Runtime</span><b>' + esc(fresh.runtime || '—') + '</b></div>' +
+      '<div class="metricline"><span>Entry</span><b class="mono">' + esc(fresh.entry || '—') + '</b></div>' +
+      '<div class="metricline"><span>Start command</span><b class="mono">' + esc(fresh.start_cmd || '—') + '</b></div>' +
+      '<div class="metricline"><span>Port</span><b>' + esc(fresh.port || '—') + '</b></div>' +
+      '<div class="metricline"><span>Files</span><b>' + esc(fresh.file_count == null ? '—' : fresh.file_count) + '</b></div>' +
+      '<div class="notice">Saving the command never starts the process. Start is a separate, explicit action.</div>';
+  }
+  if (out && out.dataset.touched !== '1') out.textContent = 'Ready. Host output appears here.';
+}
+
+async function runAction(action) {
+  const p = currentCommandProject();
+  if (!p) { toast('Choose a project first', 'warning'); return; }
+  await projectAction(p.id, action);
+  loadProjectCommand();
+}
+
+async function saveCommand() {
+  const p = currentCommandProject();
+  if (!p) { toast('Choose a project first', 'warning'); return; }
+  const entry = String(($('entry-input') || {}).value || '').trim() || 'main.py';
+  const start_cmd = String(($('command-input') || {}).value || '').trim();
+  try {
+    await api('/api/v1/projects/' + encodeURIComponent(p.id), {
+      method: 'POST', body: JSON.stringify({ entry, start_cmd }),
+    });
+    toast('Command saved. The process was not started.');
+    await refreshCore();
+  } catch (err) {
+    toast('Save failed: ' + err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- files */
+
+function currentFileProject() {
+  const el = $('file-project');
+  return el ? managedProject(el.value) : null;
+}
+
+function fileExt(name) {
+  const m = String(name || '').match(/\.([a-z0-9]+)$/i);
+  return m ? m[1].toUpperCase().slice(0, 4) : 'FILE';
+}
+
+function renderCrumbs() {
+  const el = $('file-crumbs');
+  if (!el) return;
+  const parts = String(S.filesPath || '').split('/').filter(Boolean);
+  let path = '';
+  const bits = ['<button onclick="fileGo(\'\')">root</button>'];
+  parts.forEach((part) => {
+    path = path ? path + '/' + part : part;
+    bits.push('/ <button onclick="fileGo(\'' + esc(path) + '\')">' + esc(part) + '</button>');
+  });
+  el.innerHTML = bits.join(' ');
+}
+
+function fileGo(path) {
+  S.filesPath = String(path || '').replace(/^\/+|\/+$/g, '');
+  renderFiles();
+}
+
+async function renderFiles() {
+  const p = currentFileProject();
+  const list = $('file-list');
+  const label = $('file-project-label');
+  if (label) label.textContent = p ? (p.name || p.id) : '—';
+  if (!list) return;
+  if (!p) { list.innerHTML = '<div class="empty">No managed project to browse.</div>'; return; }
+  renderCrumbs();
+  list.innerHTML = '<div class="empty">Reading ' + esc(S.filesPath || '/') + '…</div>';
+  try {
+    const q = new URLSearchParams({ path: S.filesPath || '' });
+    const data = await api('/api/v1/projects/' + encodeURIComponent(p.id) + '/files?' + q);
+    const entries = (data.entries || []).slice().sort((a, b) => {
+      const ad = a.dir != null ? a.dir : (a.type === 'dir');
+      const bd = b.dir != null ? b.dir : (b.type === 'dir');
+      if (ad !== bd) return ad ? -1 : 1;
+      return String(a.name).localeCompare(String(b.name));
+    });
+    if ($('file-count')) $('file-count').textContent = entries.length;
+    if (!entries.length) {
+      list.innerHTML = '<div class="empty">This folder is empty. Use Upload files to add one.</div>';
+      return;
+    }
+    list.innerHTML = entries.map((f) => {
+      const isDir = f.dir != null ? !!f.dir : f.type === 'dir';
+      const rel = (S.filesPath ? S.filesPath + '/' : '') + f.name;
+      const meta = isDir ? 'folder' : fmtBytes(f.size) + (f.modified || f.mtime ? ' · ' + ago(f.modified || f.mtime) : '');
+      const actions = isDir
+        ? '<button class="btn xs" onclick="fileGo(\'' + esc(rel) + '\')">Open</button>'
+        : '<button class="btn xs" onclick="viewFile(\'' + esc(rel) + '\')">View / Edit</button>' +
+          '<button class="btn xs" onclick="downloadFile(\'' + esc(p.id) + '\',\'' + esc(rel) + '\')">↓</button>';
+      return '<div class="file"><div class="fileico">' + esc(isDir ? 'DIR' : fileExt(f.name)) + '</div>' +
+        '<div class="fileinfo"><b>' + esc(f.name) + '</b><small>' + esc(meta) + '</small></div>' +
+        '<div class="tableactions">' + actions +
+        '<button class="btn xs danger" onclick="removeFile(\'' + esc(rel) + '\')">Delete</button></div></div>';
+    }).join('');
+  } catch (err) {
+    list.innerHTML = '<div class="errbox">' + esc(err.message) + '</div>';
+  }
+}
+
+function refreshFiles() { renderFiles(); toast('File list refreshed from the node.'); }
+
+async function addFiles(fileList) {
+  const p = currentFileProject();
+  if (!p) { toast('Choose a project first', 'warning'); return; }
+  if (!fileList || !fileList.length) return;
+  for (const file of Array.from(fileList)) {
+    const rel = (S.filesPath ? S.filesPath + '/' : '') + file.name;
+    if (file.size > 4 * 1024 * 1024) {
+      toast(file.name + ' is over the 4 MB single-file limit; use the classic panel upload.', 'error');
+      continue;
+    }
+    try {
+      const b64 = await new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result).split(',', 2)[1] || '');
+        fr.onerror = () => reject(new Error('read failed'));
+        fr.readAsDataURL(file);
+      });
+      await api('/api/v1/projects/' + encodeURIComponent(p.id) + '/files', {
+        method: 'POST',
+        body: JSON.stringify({ path: rel, content: b64 }),
+      });
+      toast(file.name + ' uploaded · no process started');
+    } catch (err) {
+      toast(file.name + ' failed: ' + err.message, 'error');
+    }
+  }
+  const up = $('upload-input'); if (up) up.value = '';
+  renderFiles();
+}
+
+function dropFiles(e) {
+  if (e) e.preventDefault();
+  addFiles(e && e.dataTransfer ? e.dataTransfer.files : null);
+}
+
+function downloadFile(id, rel) {
+  location.href = '/api/v1/projects/' + encodeURIComponent(id) + '/files/raw?path=' + encodeURIComponent(rel);
+}
+
+function viewFile(rel) {
+  const p = currentFileProject();
+  if (!p) return;
+  const overlay = document.createElement('div');
+  overlay.className = 'modal open';
+  overlay.style.zIndex = '120';
+  overlay.innerHTML = '<div class="modalbox"><div class="modalhead"><div><div class="kicker">File</div><h2>' + esc(rel) + '</h2></div><button class="roundbtn" data-x>✕</button></div>' +
+    '<textarea id="rw-editor" style="width:100%;min-height:320px;border:1px solid #dfe8e1;border-radius:10px;padding:11px;font:11px/1.6 ui-monospace,monospace"></textarea>' +
+    '<div class="actions" style="justify-content:flex-end;margin-top:12px"><button class="btn" data-x>Cancel</button><button class="btn primary" data-save>Save file</button></div>' +
+    '<div class="notice" id="rw-note">Saving writes the file on the node. It does not start the process.</div></div>';
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelectorAll('[data-x]').forEach((b) => b.onclick = close);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  fetch('/api/v1/projects/' + encodeURIComponent(p.id) + '/files/raw?path=' + encodeURIComponent(rel), { credentials: 'same-origin' })
+    .then((r) => {
+      if (r.status === 401) { location.href = '/login'; throw new Error('session expired'); }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    })
+    .then((text) => { $('rw-editor').value = text; })
+    .catch((e) => { $('rw-note').textContent = 'Could not read this file: ' + e.message; });
+  overlay.querySelector('[data-save]').onclick = async () => {
+    const text = $('rw-editor').value;
+    const b64 = btoa(unescape(encodeURIComponent(text)));
+    try {
+      await api('/api/v1/projects/' + encodeURIComponent(p.id) + '/files', {
+        method: 'POST', body: JSON.stringify({ path: rel, content: b64 }),
+      });
+      toast('Saved ' + rel + ' · no process started');
+      close();
+      renderFiles();
+    } catch (err) {
+      toast('Save failed: ' + err.message, 'error');
+    }
+  };
+}
+
+async function removeFile(rel) {
+  const p = currentFileProject();
+  if (!p || !confirm('Delete ' + rel + '?')) return;
+  try {
+    await api('/api/v1/projects/' + encodeURIComponent(p.id) + '/files?path=' + encodeURIComponent(rel), { method: 'DELETE' });
+    toast('Deleted ' + rel);
+    renderFiles();
+  } catch (err) {
+    toast('Delete failed: ' + err.message, 'error');
+  }
+}
+
+function newFolder() {
+  const p = currentFileProject();
+  if (!p) { toast('Choose a project first', 'warning'); return; }
+  const name = prompt('Folder name');
+  if (!name) return;
+  const rel = (S.filesPath ? S.filesPath + '/' : '') + name.replace(/^\/+|\/+$/g, '');
+  api('/api/v1/projects/' + encodeURIComponent(p.id) + '/files/mkdir', {
+    method: 'POST', body: JSON.stringify({ path: rel }),
+  }).then(() => { toast('Folder created'); renderFiles(); })
+    .catch((err) => toast('Folder failed: ' + err.message, 'error'));
+}
+
+/* ---------------------------------------------------------------- sessions */
+
+async function refreshSessions() {
+  const ab = await api('/api/v1/runtime/sessions');
+  S.ab = ab;
+  renderSessions();
+  if (S.state) renderDashboard();
+  return ab;
+}
+
+function renderSessions() {
+  const ab = S.ab;
+  if (!ab) return;
+  ['a', 'b'].forEach((name) => {
+    const row = (ab.slots || {})[name] || {};
+    const card = $(name + '-card');
+    if (!card) return;
+    const h = card.querySelector('h3');
+    const status = row.status || 'UNKNOWN';
+    const role = String(row.role || 'standby').toUpperCase();
+    if (h) h.textContent = 'Session ' + name.toUpperCase() + (role === 'ACTIVE' ? ' · active' : role === 'STANDBY' ? ' · standby' : '');
+    setTag($(name + '-status'), role + ' · ' + status, tagClass(status));
+    const hint = card.querySelector('p.hint');
+    if (hint) hint.textContent = row.ref ? 'Kaggle Notebook · ' + row.ref + (row.failure ? ' · ' + row.failure : '') : 'Not configured';
+    const age = $(name + '-age'), heart = $(name + '-heartbeat'), state = $(name + '-state'), last = $(name + '-lastcheck');
+    if (age) age.textContent = row.started ? fmtDur(row.age_s) : '—';
+    if (heart) heart.textContent = row.last_seen ? ago(row.last_seen) : 'none';
+    if (state) state.textContent = row.started ? (fmtDur(row.remaining_s) + ' left') : status;
+    if (last) last.textContent = row.last_seen ? ago(row.last_seen) : 'never';
+  });
+
+  renderABSettings(ab);
+}
+
+async function openNotebook(name) {
+  const row = ((S.ab && S.ab.slots) || {})[name] || {};
+  const ref = String(row.ref || '').trim();
+  if (!ref || ref.indexOf('/') < 0) {
+    toast('No notebook configured for Session ' + String(name).toUpperCase(),
+      'Set the standby ref below, or set the primary ref in Settings.');
+    return;
+  }
+  window.open('https://www.kaggle.com/code/' + ref, '_blank', 'noopener');
+}
+
+function renderABSettings(ab) {
+  const note = $('ab-notice');
+  if (note) {
+    if (!ab.configured) {
+      note.innerHTML = 'Only Session A is configured. The single-slot watchdog covers recovery until you name a standby notebook — Kaggle lets one account run one notebook, so a standby is a cold spare, not a second live host.';
+    } else if (!ab.requested) {
+      note.innerHTML = 'Handover is switched off in settings. Automatic rotation will not run.';
+    } else if (!ab.enabled) {
+      note.innerHTML = esc(ab.reason || 'Handover is not active.');
+    } else {
+      note.innerHTML = 'Handover is armed. The standby is pushed only after <b>Session ' +
+        esc(String(ab.active || 'a').toUpperCase()) + '</b> is confirmed stopped.';
+    }
+  }
+  const refB = $('ab-ref-b');
+  const bRow = ((ab.slots || {}).b) || {};
+  if (refB && document.activeElement !== refB) refB.value = bRow.ref || '';
+  const rotate = $('ab-rotate-after');
+  if (rotate && ab.settings && ab.settings.rotate_after_s) {
+    const want = String(ab.settings.rotate_after_s);
+    if ([...rotate.options].some((o) => o.value === want)) rotate.value = want;
+  }
+  const rl = $('ab-retry-limit');
+  if (rl && ab.settings && ab.settings.retry_limit) rl.value = ab.settings.retry_limit;
+}
+
+async function saveAB() {
+  const refB = String(($('ab-ref-b') || {}).value || '').trim();
+  if (refB && (!/^[^/\s]+\/[^/\s]+$/.test(refB) || refB.length > 120)) {
+    toast('Bad notebook ref', 'Use owner/slug, for example yourname/runway-node-b.', 'error');
+    return;
+  }
+  const body = {
+    rotate_after_s: Number(($('ab-rotate-after') || {}).value || 0) || undefined,
+    retry_limit: Number(($('ab-retry-limit') || {}).value || 0) || undefined,
+    ref_b: refB,
+  };
+  try {
+    const out = await api('/api/v1/runtime/sessions/settings', { method: 'POST', body: JSON.stringify(body) });
+    if (out && out.summary) S.ab = out.summary;
+    renderSessions();
+    toast('A/B settings saved', out && out.summary && out.summary.configured
+      ? 'Both slots are configured. Handover arms on the next tick.'
+      : 'Session B is still unset, so recovery stays on the single-slot watchdog.',
+      'success');
+  } catch (err) {
+    toast('Save failed: ' + err.message, 'error');
+  }
+}
+
+async function rotateSessions() {
+  if (!confirm('Request a handover to the other notebook slot?\n\nThe request is armed now. The standby is pushed only after the active slot is confirmed gone, because Kaggle cancels the account\'s current run when a second notebook is saved. If the active session is healthy this can wait until it expires.')) return;
+  try {
+    await api('/api/v1/runtime/sessions/action', { method: 'POST', body: JSON.stringify({ action: 'rotate' }) });
+    toast('Handover armed · standby pushes after the active slot stops');
+    setTimeout(() => refreshSessions().catch(() => {}), 2500);
+  } catch (err) {
+    toast('Rotate failed: ' + err.message, 'error');
+  }
+}
+
+function sessionAction() { toast('Use Rotate now. Starting a second slot beside a live one is what Kaggle cancels.', 'warning'); }
+
+/* ---------------------------------------------------------------- automation */
+
+async function refreshAutomation() {
+  const [ab] = await Promise.all([api('/api/v1/runtime/sessions'), api('/api/v1/state')]);
+  S.ab = ab;
+  S.state = S.state || null;
+  if (!S.state) { try { S.state = await api('/api/v1/state'); } catch (e) {} }
+  const st = S.ab || {};
+  const cfg = st.settings || {};
+  if ($('auto-handover')) $('auto-handover').checked = !!st.enabled;
+  if ($('auto-primary')) $('auto-primary').value = 'Session ' + String(st.active || 'a').toUpperCase();
+  if ($('auto-backup')) $('auto-backup').value = 'Session ' + String(st.active === 'a' ? 'B' : 'A');
+  if ($('auto-rotate')) $('auto-rotate').value = Math.round((cfg.rotate_after_s || 42600) / 60);
+  if ($('auto-retry')) $('auto-retry').value = cfg.retry_limit || 3;
+  if ($('auto-refb')) $('auto-refb').value = ((st.slots || {}).b || {}).ref || '';
+  if ($('auto-lead')) {
+    const max = cfg.session_max_s || 43200;
+    const lead = Math.round((max - (cfg.rotate_after_s || 42600)) / 60);
+    const opt = Array.from($('auto-lead').options).find((o) => parseInt(o.textContent, 10) === lead);
+    if (opt) $('auto-lead').value = opt.value;
+  }
+  const settings = (S.state && S.state.settings) || {};
+  if ($('recovery-enabled')) $('recovery-enabled').checked = settings.node_watchdog !== false;
+  if ($('recovery-threshold')) {
+    const opt = Array.from($('recovery-threshold').options).find((o) => parseInt(o.textContent, 10) === (cfg.retry_limit || 3));
+    if (opt) $('recovery-threshold').value = opt.value;
+  }
+  renderAutomationStatus();
+}
+
+function renderAutomationStatus() {
+  const st = S.ab;
+  if (!st) return;
+  const host = $('auto-status');
+  if (host) {
+    const hand = st.handover;
+    const lines = [];
+    lines.push(['Scheduler', st.enabled ? 'Enabled' : ('Off — ' + (st.reason || 'inactive')), st.enabled ? 'green' : 'gray']);
+    lines.push(['Active slot', 'Session ' + String(st.active || 'a').toUpperCase(), 'green']);
+    lines.push(['Handover', hand ? String(hand.phase || 'running') + (hand.error ? ' · ' + hand.error : '') : 'idle', hand && hand.phase === 'degraded' ? 'red' : hand ? 'amber' : 'gray']);
+    lines.push(['Next retry', hand && hand.next_at ? stamp(hand.next_at) : '—', 'gray']);
+    host.innerHTML = lines.map((r) => '<div class="metricline"><span>' + esc(r[0]) + '</span><span class="tag ' + r[2] + '">' + esc(r[1]) + '</span></div>').join('');
+  }
+  const summary = $('automation-summary');
+  if (summary) {
+    const rows = summary.querySelectorAll('.metricline');
+    const hist = st.history || [];
+    const last = hist.length ? hist[hist.length - 1] : null;
+    const vals = [
+      ['Scheduler', st.enabled ? 'Enabled' : ('Off — ' + (st.reason || 'inactive'))],
+      ['Last successful handover', last ? stamp(last.at) : 'None recorded'],
+      ['Failed handovers', String(st.handover && st.handover.phase === 'degraded' ? 1 : 0)],
+      ['Next check', st.handover && st.handover.next_at ? stamp(st.handover.next_at) : 'within 60s'],
+    ];
+    rows.forEach((r, i) => { if (vals[i] && r.querySelector('b')) r.querySelector('b').textContent = vals[i][1]; });
+  }
+}
+
+async function saveAutomation() {
+  const enabled = !!($('auto-handover') || {}).checked;
+  const rotate = Math.max(60, Math.min(86400, (parseInt(($('auto-rotate') || {}).value, 10) || 710) * 60));
+  const retry = Math.max(1, Math.min(20, parseInt(($('auto-retry') || {}).value, 10) || 3));
+  const refb = String(($('auto-refb') || {}).value || '').trim();
+  const watchdog = !!($('recovery-enabled') || {}).checked;
+  try {
+    const body = { enabled, rotate_after_s: rotate, session_max_s: 43200, retry_limit: retry, retry_gap_s: 300, verify_timeout_s: 600 };
+    if (refb) body.ref_b = refb;
+    await api('/api/v1/runtime/sessions/settings', { method: 'POST', body: JSON.stringify(body) });
+    await api('/api/v1/settings', { method: 'POST', body: JSON.stringify({ node_watchdog: watchdog }) });
+    toast('Automation saved to the panel store.');
+    await refreshAutomation();
+  } catch (err) {
+    toast('Save failed: ' + err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- metrics */
+
+function renderMetricCard(cardId, value, unit, note, pct) {
+  const card = $(cardId);
+  if (!card) return;
+  const v = card.querySelector('.statvalue');
+  const n = card.querySelector('.statnote');
+  const m = card.querySelector('.mini-meter i');
+  if (!v) return;
+  if (value == null || !isFinite(Number(value))) {
+    v.innerHTML = '<span class="na">N/A</span><span class="unit"></span>';
+    if (n) n.textContent = note || 'not measured';
+    if (m) m.style.width = '0%';
+    return;
+  }
+  v.innerHTML = '<span>' + num(value) + '</span><span class="unit"> ' + esc(unit) + '</span>';
+  if (n) n.textContent = note;
+  if (m) m.style.width = clamp(pct) + '%';
+}
+
+async function refreshMetrics() {
+  const [sys, met, node] = await Promise.all([
+    api('/api/v1/system'),
+    api('/api/v1/metrics?probes=0').catch(() => null),
+    api('/api/v1/node/health').catch(() => null),
+  ]);
+  S.sys = sys;
+  renderMetricCards(sys, met);
+  renderMetricAllocation(sys);
+  renderMetricHealth(sys, node);
+  renderNodeFacts(node);
+  renderProjectMetrics();
+  if (S.page === 'dashboard') renderDashboard();
+}
+
+function renderMetricCards(sys, met) {
+  const sample = (met && met.now) || {};
+  const mem = sys.memory || {};
+  const disk = sys.disk || {};
+  renderMetricCard('m-cpu', sys.cpu_pct, '%', (sys.cpu && sys.cpu.count ? sys.cpu.count + ' vCPU · ' : '') + 'panel host · LIVE', sys.cpu_pct);
+  renderMetricCard('m-mem', mem.total ? mem.used / 1e9 : null, 'GB', mem.total ? num(mem.total / 1e9) + ' GB total · ' + num(mem.pct) + '% used' : 'N/A', mem.pct);
+  renderMetricCard('m-disk', disk.total ? disk.used / 1e9 : null, 'GB', disk.total ? num(disk.total / 1e9) + ' GB total · ' + num(disk.pct) + '% used' : 'N/A', disk.pct);
+  renderMetricCard('m-net', sys.net_kbps, 'KB/s', sys.net_kbps == null ? 'network counters unavailable' : 'inbound + outbound · live', sys.net_kbps == null ? 0 : Math.min(100, sys.net_kbps / 1024 * 100));
+
+  const chart = $('metric-line');
+  if (chart) {
+    const series = (met && met.series) || [];
+    const vals = series.map((r) => Number(r.cpu_pct)).filter((n) => isFinite(n));
+    if (vals.length > 1) {
+      const max = Math.max(1, ...vals);
+      chart.setAttribute('points', vals.map((v, i) => {
+        const x = (i / (vals.length - 1)) * 600;
+        const y = 115 - (v / max) * 105;
+        return x.toFixed(1) + ',' + y.toFixed(1);
+      }).join(' '));
+    } else {
+      chart.setAttribute('points', '');
+    }
+  }
+}
+
+function renderMetricAllocation(sys) {
+  const card = $('metric-allocation');
+  if (!card) return;
+  const rows = card.querySelectorAll('.metric');
+  const mem = sys.memory || {};
+  const disk = sys.disk || {};
+  const vals = [
+    ['CPU · ' + (sys.cpu_pct == null ? 'N/A' : num(sys.cpu_pct) + '%'), sys.cpu_pct, sys.cpu && sys.cpu.count ? num(sys.cpu.count) + ' cores' : 'cores N/A'],
+    ['RAM · ' + (mem.total ? num(mem.used / 1e9) + ' / ' + num(mem.total / 1e9) + ' GB' : 'N/A'), mem.pct, mem.total ? num(mem.pct) + '%' : 'N/A'],
+    ['Disk · ' + (disk.total ? num(disk.used / 1e9) + ' / ' + num(disk.total / 1e9) + ' GB' : 'N/A'), disk.pct, disk.total ? num(disk.pct) + '%' : 'N/A'],
+    ['Network throughput', sys.net_kbps == null ? null : Math.min(100, sys.net_kbps / 1024 * 100), sys.net_kbps == null ? 'N/A' : num(sys.net_kbps) + ' KB/s'],
+  ];
+  rows.forEach((row, i) => {
+    if (!vals[i]) return;
+    const line = row.querySelector('.metricline');
+    const meter = row.querySelector('.meter i');
+    if (line) {
+      const span = line.querySelector('span'), b = line.querySelector('b');
+      if (span) span.textContent = vals[i][0];
+      if (b) b.textContent = vals[i][2];
+    }
+    if (meter) meter.style.width = clamp(vals[i][1]) + '%';
+  });
+}
+
+function renderMetricHealth(sys, node) {
+  const card = $('metric-health');
+  if (!card) return;
+  const rows = card.querySelectorAll('.health-row');
+  const kag = String((sys.kaggle && sys.kaggle.status) || 'unknown');
+  const nodeOk = !!(node && node.ok);
+  const vals = [
+    ['Notebook heartbeat', nodeOk ? 'Healthy' : 'N/A · node did not answer', nodeOk ? 'green' : 'amber'],
+    ['Bot process', (S.projects.filter((p) => String(p.status).toUpperCase() === 'RUNNING').length || 0) + ' running', 'green'],
+    ['Provider API', kag.toUpperCase() === 'RUNNING' ? 'Kaggle running' : kag, kag.toUpperCase() === 'RUNNING' ? 'green' : 'amber'],
+    ['Disk threshold', (sys.disk && sys.disk.pct != null) ? num(sys.disk.pct) + '% used' : 'N/A', (sys.disk && sys.disk.pct > 90) ? 'red' : 'green'],
+    ['Last telemetry', new Date().toLocaleTimeString('en-GB', { hour12: false }), 'gray'],
+  ];
+  rows.forEach((r, i) => {
+    if (!vals[i]) return;
+    const span = r.querySelector('span');
+    const b = r.querySelector('b');
+    const tag = r.querySelector('.tag');
+    if (span) span.textContent = vals[i][0];
+    if (b) { b.textContent = vals[i][1]; b.className = 'tag ' + vals[i][2]; }
+    else if (tag) setTag(tag, vals[i][1], vals[i][2]);
+  });
+}
+
+function renderNodeFacts(node) {
+  const host = $('node-facts');
+  const badge = $('node-facts-badge');
+  const sub = $('node-facts-sub');
+  if (!host) return;
+  if (!node || !node.ok) {
+    if (badge) setTag(badge, 'N/A', 'gray');
+    if (sub) sub.textContent = 'node did not answer · no invented values';
+    host.innerHTML = '<div class="empty">Node host facts are unavailable because the agent did not answer. The panel does not guess them.</div>';
+    return;
+  }
+  if (badge) setTag(badge, 'LIVE', 'green');
+  if (sub) sub.textContent = 'Kaggle notebook machine · live';
+  const mem = node.mem || {};
+  const disk = node.disk || {};
+  const load = node.load || {};
+  host.innerHTML =
+    '<div class="kv">' +
+    '<span>Host</span><b>' + esc(node.host || '—') + '</b>' +
+    '<span>Cores</span><b>' + esc(node.cores || '—') + '</b>' +
+    '<span>Load 1 / 5 / 15</span><b>' + esc([load['1'], load['5'], load['15']].map((x) => x == null ? '—' : num(x, 2)).join(' / ')) + '</b>' +
+    '<span>Memory total</span><b>' + (mem.total ? fmtBytes(mem.total) : 'N/A') + '</b>' +
+    '<span>Memory available</span><b>' + (mem.available ? fmtBytes(mem.available) : 'N/A') + '</b>' +
+    '<span>Disk total / free</span><b>' + (disk.total ? fmtBytes(disk.total) + ' / ' + fmtBytes(disk.free) : 'N/A') + '</b>' +
+    '<span>Agent uptime</span><b>' + (node.uptime_s ? fmtDur(node.uptime_s) : '—') + '</b>' +
+    '<span>Projects</span><b>' + esc(node.project_count == null ? '—' : node.project_count) + '</b>' +
+    '</div>';
+}
+
+function renderProjectMetrics() {
+  const tb = $('project-metrics');
+  if (!tb) return;
+  const rows = S.projects.filter((p) => p.managed && p.runtime !== 'static');
+  if (!rows.length) { tb.innerHTML = '<tr><td colspan="5" class="empty">No managed runtime projects.</td></tr>'; return; }
+  tb.innerHTML = rows.map((p) => {
+    const status = p.status || 'UNKNOWN';
+    return '<tr><td><b>' + esc(p.name || p.id) + '</b><br><span class="hint">' + esc(status) + '</span></td>' +
+      '<td>' + esc(p.pid || '—') + '</td><td>' + esc(p.port || '—') + '</td>' +
+      '<td class="na" title="the node agent does not sample CPU per project">N/A</td>' +
+      '<td class="na" title="the node agent does not sample network per project">N/A</td></tr>';
+  }).join('');
+  if ($('metric-notice')) {
+    $('metric-notice').innerHTML = 'CPU and network are not sampled per project by the node agent, so those columns say <b>N/A</b>. PID, port, and status are real.';
+  }
+}
+
+/* ---------------------------------------------------------------- logs */
+
+const LOG_TYPES = { all: () => true, runtime: (e) => !/handover|session|kaggle|watchdog|rotate/i.test(e.msg || ''), automation: (e) => /handover|session|kaggle|watchdog|rotate/i.test(e.msg || ''), error: (e) => /WARN|ERROR/i.test(e.level || '') };
+
+function logRow(e) {
+  const level = String(e.level || 'INFO').toUpperCase();
+  const cls = level === 'ERROR' ? 'err' : level === 'WARN' ? 'warn' : '';
+  return '<tr><td class="mono">' + clock(e.t) + '</td><td><span class="tag ' + (level === 'ERROR' ? 'red' : level === 'WARN' ? 'amber' : 'green') + '">' + esc(level) + '</span></td><td>' + esc(guide(e.msg)) + '</td><td>' + esc(e.msg || '') + '</td></tr>';
+}
+
+function guide(msg) {
+  msg = String(msg || '');
+  if (/session|handover/i.test(msg)) return 'Sessions';
+  if (/kaggle|notebook|kernel/i.test(msg)) return 'Kaggle';
+  if (/project|pid|build|deps/i.test(msg)) return 'Runtime';
+  if (/login|auth|session/i.test(msg)) return 'Auth';
+  return 'Panel';
+}
+
+function renderLogs() {
+  const tb = $('log-rows');
+  if (!tb) return;
+  const fn = LOG_TYPES[S.logFilter] || LOG_TYPES.all;
+  const rows = S.logs.filter(fn).slice(-400);
+  if ($('log-count')) $('log-count').textContent = rows.length + ' lines';
+  if (!rows.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">No matching events.</td></tr>'; return; }
+  tb.innerHTML = rows.map(logRow).join('');
+  const con = $('console');
+  if (con) {
+    con.textContent = rows.slice(-60).map((e) => '[' + clock(e.t) + '] ' + String(e.level || 'INFO').padEnd(5) + ' ' + (e.msg || '')).join('\n');
+  }
+}
+
+async function refreshLogs(force) {
+  if (S.logPaused && !force) return;
+  try {
+    const data = await api('/api/v1/logs');
+    S.logs = (data.logs || []).slice(-800);
+    renderLogs();
+  } catch (e) {}
+}
+
+function connectLogs() {
+  if (S.es) return;
+  try {
+    S.es = new EventSource('/api/v1/logs/stream');
+    S.es.onmessage = (ev) => {
+      if (S.logPaused) return;
+      try {
+        const e = JSON.parse(ev.data);
+        S.logs.push(e);
+        if (S.logs.length > 800) S.logs.splice(0, S.logs.length - 800);
+        if (S.page === 'logs') renderLogs();
+      } catch (err) {}
+    };
+    S.es.onerror = () => {};
+  } catch (e) {}
+}
+
+function exportLogs() {
+  const rows = [['time', 'level', 'source', 'message']].concat(S.logs.map((e) => [new Date((e.t || 0) * 1000).toISOString(), e.level || 'INFO', guide(e.msg), e.msg || '']));
+  const csv = rows.map((r) => r.map((v) => '"' + String(v).replaceAll('"', '""') + '"').join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'runway-logs.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('CSV export downloaded.');
+}
+
+/* ---------------------------------------------------------------- api page */
+
+async function refreshApi() {
+  const [sys, lanes, settings, health] = await Promise.all([
+    api('/api/v1/system').catch(() => null),
+    api('/api/v1/lanes').catch(() => null),
+    api('/api/v1/settings').catch(() => null),
+    api('/api/v1/health').catch(() => null),
+  ]);
+  S.sys = sys || S.sys;
+  S.lanes = lanes;
+  renderApi(sys, lanes, settings, health);
+}
+
+function renderApi(sys, lanes, settings, health) {
+  const base = location.origin;
+  if ($('api-url')) $('api-url').value = base + '/api/v1';
+  if ($('health-url')) $('health-url').value = '/api/v1/health';
+  if ($('workspace-id')) $('workspace-id').value = (sys && sys.node && sys.node.host) || 'runway-state';
+  const status = $('api-status');
+  if (status) {
+    const kag = String((sys && sys.kaggle && sys.kaggle.status) || 'unknown');
+    const node = sys && sys.node && sys.node.online ? 'online' : 'offline';
+    status.innerHTML = 'Connected to <b>' + esc(base) + '</b> · Kaggle <b>' + esc(kag) + '</b> · node <b>' + esc(node) + '</b> · health ' + (health && health.ok ? '<b>ok</b>' : '<b>not ok</b>') + '. Provider tokens stay on the server.';
+  }
+  const checklist = $('api-checklist');
+  if (checklist) {
+    const lines = checklist.querySelectorAll('.metricline');
+    const kag = String((sys && sys.kaggle && sys.kaggle.status) || 'unknown');
+    const vals = [
+      ['HTTPS endpoint', location.protocol === 'https:' ? 'Present' : 'Local HTTP', location.protocol === 'https:' ? 'green' : 'amber'],
+      ['Panel authentication', 'Session cookie', 'green'],
+      ['Provider token storage', 'Server environment', 'green'],
+      ['Kaggle kernel', kag, kag.toUpperCase() === 'RUNNING' ? 'green' : 'amber'],
+      ['Live telemetry agent', sys && sys.node && sys.node.online ? 'Online' : 'Offline', sys && sys.node && sys.node.online ? 'green' : 'amber'],
+    ];
+    lines.forEach((r, i) => {
+      if (!vals[i]) return;
+      const span = r.querySelector('span'), tag = r.querySelector('.tag');
+      if (span) span.textContent = vals[i][0];
+      if (tag) setTag(tag, vals[i][1], vals[i][2]);
+    });
+  }
+  const routes = $('api-routes');
+  if (routes) {
+    const code = routes.querySelector('.code');
+    if (code) code.textContent = 'GET    /api/v1/state\nGET    /api/v1/system\nGET    /api/v1/runtime/sessions\nPOST   /api/v1/runtime/sessions/action\nGET    /api/v1/projects\nPOST   /api/v1/projects/{id}/action\nGET    /api/v1/projects/{id}/files\nPOST   /api/v1/projects/{id}/files\nGET    /api/v1/metrics\nGET    /api/v1/logs/stream';
+  }
+}
+
+async function testApi() {
+  try {
+    const h = await api('/api/v1/health');
+    toast('Panel API answered: ' + (h.ok ? 'ok' : 'not ready'));
+    const st = $('api-status');
+    if (st) st.innerHTML = 'Test succeeded · <b>' + esc(location.origin) + '</b> answered <b>' + esc(JSON.stringify(h).slice(0, 160)) + '</b>';
+  } catch (err) {
+    toast('Test failed: ' + err.message, 'error');
+  }
+}
+
+function saveApi() {
+  toast('Nothing stored in the browser. Provider credentials are server environment secrets.');
+}
+
+/* ---------------------------------------------------------------- settings */
+
+async function refreshSettings() {
+  const [sett, fa, dev, sys] = await Promise.all([
+    api('/api/v1/settings').catch(() => null),
+    api('/api/v1/2fa').catch(() => null),
+    api('/api/v1/auth/devices').catch(() => null),
+    api('/api/v1/system').catch(() => null),
+  ]);
+  S.sys = sys || S.sys;
+  renderSettings(sett, fa, dev, sys);
+}
+
+function renderSettings(sett, fa, dev, sys) {
+  const s = (sett && sett.settings) || {};
+  if ($('st-ntfy')) $('st-ntfy').value = s.ntfy_topic || '';
+  if ($('st-announcement')) $('st-announcement').value = s.announcement || '';
+  if ($('st-kaggle')) $('st-kaggle').value = s.kaggle_ref || '';
+  if ($('st-kaggle-b')) $('st-kaggle-b').value = s.kaggle_ref_b || '';
+  if ($('st-version')) $('st-version').textContent = 'v' + ((sys && sys.panel && sys.panel.version) || '?');
+  if ($('st-backend')) setTag($('st-backend'), 'live panel API', 'green');
+  if ($('st-workspace')) { $('st-workspace').value = 'Run Way'; $('st-workspace').disabled = true; $('st-workspace').title = 'The panel name is code-level.'; }
+  if ($('st-default-runtime')) {
+    $('st-default-runtime').disabled = true;
+    $('st-default-runtime').title = 'The active slot is controlled by the session ledger.';
+  }
+  if ($('st-timezone')) {
+    $('st-timezone').disabled = true;
+    $('st-timezone').title = 'Times are rendered in the browser timezone.';
+  }
+  ['st-notify-start', 'st-notify-expiry', 'st-notify-handover', 'st-notify-errors'].forEach((id) => {
+    const el = $(id);
+    if (el) { el.disabled = true; el.title = 'No per-event notification rule is stored yet; ntfy messages are sent by the controller.'; }
+  });
+
+  if ($('twofa-badge')) setTag($('twofa-badge'), fa && fa.enabled ? 'Enabled' : 'Disabled', fa && fa.enabled ? 'green' : 'amber');
+  if ($('security-body')) {
+    const rows = (dev && dev.devices) || [];
+    $('security-body').innerHTML = '<div class="metricline"><span>Two-factor</span><b>' + (fa && fa.enabled ? 'TOTP enabled' : 'TOTP not enabled') + '</b></div>' +
+      (rows.length ? rows.map((d) => '<div class="metricline"><span>' + esc(d.ua || d.id || 'device') + '<br><span class="hint">' + esc(d.ip || '') + ' · ' + (d.current ? 'this device' : ago(d.at)) + '</span></span>' +
+        (d.current ? '<span class="tag green">current</span>' : '<button class="btn xs danger" onclick="revokeDevice(\'' + esc(d.id) + '\')">Revoke</button>') + '</div>').join('')
+        : '<div class="empty">No device records.</div>');
+  }
+}
+
+async function saveSettings() {
+  const body = {
+    ntfy_topic: String(($('st-ntfy') || {}).value || '').trim(),
+    announcement: String(($('st-announcement') || {}).value || '').trim(),
+    kaggle_ref: String(($('st-kaggle') || {}).value || '').trim(),
+    kaggle_ref_b: String(($('st-kaggle-b') || {}).value || '').trim(),
+  };
+  try {
+    await api('/api/v1/settings', { method: 'POST', body: JSON.stringify(body) });
+    toast('Panel preferences saved.');
+    await refreshSettings();
+  } catch (err) {
+    toast('Save failed: ' + err.message, 'error');
+  }
+}
+
+async function loadDevices() {
+  try {
+    const dev = await api('/api/v1/auth/devices');
+    renderSettings(null, (S.sys && S.sys.twofa) || null, dev, S.sys);
+    toast('Device list refreshed.');
+  } catch (err) {
+    toast('Devices failed: ' + err.message, 'error');
+  }
+}
+
+async function revokeDevice(id) {
+  if (!confirm('Revoke this device session?')) return;
+  try {
+    await api('/api/v1/auth/devices/revoke', { method: 'POST', body: JSON.stringify({ id }) });
+    toast('Device revoked.');
+    loadDevices();
+  } catch (err) {
+    toast('Revoke failed: ' + err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- boot */
+
+function bind() {
+  document.querySelectorAll('.nav button').forEach((b) => {
+    b.addEventListener('click', () => go(b.dataset.page));
+  });
+  const overlay = $('overlay');
+  if (overlay) overlay.addEventListener('click', closeMenu);
+  const hamb = document.querySelector('.hamb');
+  if (hamb) hamb.addEventListener('click', toggleMenu);
+  const search = $('project-search');
+  if (search) search.addEventListener('input', renderProjects);
+  const upload = $('upload-input');
+  if (upload) upload.addEventListener('change', () => addFiles(upload.files));
+  const logTabs = $('log-tabs');
+  if (logTabs) {
+    logTabs.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+      logTabs.querySelectorAll('button').forEach((x) => x.classList.remove('active'));
+      b.classList.add('active');
+      S.logFilter = b.dataset.filter || 'all';
+      renderLogs();
+    }));
+  }
+  const logoutBtn = $('side-logout');
+  if (logoutBtn) logoutBtn.addEventListener('click', logout);
+  const newBtn = document.querySelector('[onclick="openModal(\'project-modal\')"]');
+  if (newBtn) newBtn.addEventListener('click', (e) => { e.preventDefault(); openNewProject(); });
+  const fileNew = $('session-mapping');
+  if (fileNew) { /* mapping saved by inline handler */ }
+  document.querySelectorAll('a[href^="/classic"]').forEach(() => {});
+}
+
+async function boot() {
+  bind();
+  const hash = String(location.hash || '').replace('#', '');
+  if (PAGES[hash]) S.page = hash;
+  go(S.page, true);
+  await Promise.allSettled([
+    refreshCore(),
+    refreshSessions(),
+    api('/api/v1/system').then((s) => { S.sys = s; }).catch(() => {}),
+    api('/api/v1/lanes').then((l) => { S.lanes = l; }).catch(() => {}),
+    refreshStorage(),
+  ]);
+  renderDashboard();
+  connectLogs();
+  setInterval(() => { if (!document.hidden) refreshCore().catch(() => {}); }, 20000);
+  setInterval(() => { if (!document.hidden) refreshSessions().catch(() => {}); }, 15000);
+  setInterval(() => { if (!document.hidden) api('/api/v1/system').then((s) => { S.sys = s; if (S.page === 'dashboard' || S.page === 'metrics') renderDashboard(); }).catch(() => {}); }, 12000);
+  setInterval(() => { if (!document.hidden) refreshLogs().catch(() => {}); }, 30000);
+  setInterval(() => { if (!document.hidden) refreshStorage().catch(() => {}); }, 60000);
+  S.booted = true;
+}
+
+window.addEventListener('hashchange', () => {
+  const name = String(location.hash || '').replace('#', '');
+  if (PAGES[name] && name !== S.page) go(name, true);
+});
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else boot();

@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#f4f8f5">
+<title>Secure Access | Verdant Cloud</title>
+<style>
+:root{--bg:#f3f8f4;--white:#fff;--ink:#17291e;--muted:#7b8b80;--line:#e3ece5;--green:#23834b;--green2:#36a765;--pale:#eaf5ed;--red:#c94f55;--amber:#a87524;--shadow:0 24px 70px rgba(25,66,39,.12);--radius:22px}
+*{box-sizing:border-box}html{min-height:100%;background:var(--bg)}body{margin:0;min-height:100vh;color:var(--ink);font:14px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:radial-gradient(ellipse at 14% 12%,#e4f3e8 0,transparent 34%),radial-gradient(ellipse at 88% 85%,#e7f3ea 0,transparent 32%),var(--bg);display:grid;place-items:center;padding:24px;overflow-x:hidden}
+button,input{font:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible{outline:3px solid #a7d9b4;outline-offset:3px}
+.ambient{position:fixed;inset:0;pointer-events:none;overflow:hidden}.orb{position:absolute;border:1px solid #cfe5d4;border-radius:50%;opacity:.5;animation:float 12s ease-in-out infinite}.orb.one{width:310px;height:310px;left:-135px;top:12%}.orb.two{width:220px;height:220px;right:-85px;bottom:8%;animation-delay:-4s}.orb.three{width:70px;height:70px;right:18%;top:13%;background:#e9f6ec;animation-delay:-7s}@keyframes float{50%{transform:translateY(-17px) translateX(9px)}}
+.shell{width:min(100%,1010px);min-height:610px;display:grid;grid-template-columns:1fr 1fr;position:relative;z-index:1;background:#fff;border:1px solid #e1ebe3;border-radius:28px;overflow:hidden;box-shadow:var(--shadow);animation:appear .55s cubic-bezier(.2,.8,.2,1)}@keyframes appear{from{opacity:0;transform:translateY(15px) scale(.99)}to{opacity:1;transform:none}}
+.visual{position:relative;overflow:hidden;padding:40px;background:linear-gradient(145deg,#176c3c,#25894e 55%,#45a96a);color:#fff;display:flex;flex-direction:column;justify-content:space-between}.visual:before,.visual:after{content:"";position:absolute;border:1px solid #ffffff20;border-radius:50%;pointer-events:none}.visual:before{width:480px;height:480px;right:-220px;top:80px}.visual:after{width:330px;height:330px;right:-145px;top:155px}.brand{display:flex;align-items:center;gap:11px;font-weight:850;letter-spacing:-.3px;position:relative;z-index:1}.brandmark{width:39px;height:39px;border-radius:13px;background:#ffffff20;border:1px solid #ffffff35;display:grid;place-items:center;font-size:19px;backdrop-filter:blur(8px)}.brand small{display:block;font-size:9px;letter-spacing:1.2px;color:#d5efdc;font-weight:700;margin-top:1px}.visual-copy{position:relative;z-index:1;max-width:390px;margin:35px 0}.eyebrow{font-size:10px;letter-spacing:1.7px;text-transform:uppercase;color:#c9ead2;font-weight:850}.visual h1{font-size:clamp(30px,4vw,43px);line-height:1.08;letter-spacing:-1.6px;margin:13px 0 14px}.visual-copy p{font-size:13px;line-height:1.8;color:#d9f0df;max-width:330px;margin:0}.shield-stage{width:180px;height:180px;margin:26px auto 5px;position:relative;display:grid;place-items:center;z-index:1}.shield-ring{position:absolute;inset:0;border:1px solid #ffffff38;border-radius:50%;animation:spin 24s linear infinite}.shield-ring:before,.shield-ring:after{content:"";position:absolute;width:8px;height:8px;border-radius:50%;background:#d6f4de;box-shadow:0 0 18px #fff}.shield-ring:before{top:18px;left:35px}.shield-ring:after{bottom:22px;right:23px}@keyframes spin{to{transform:rotate(360deg)}}.shield{width:104px;height:118px;clip-path:polygon(50% 0,91% 16%,86% 68%,50% 100%,14% 68%,9% 16%);background:linear-gradient(145deg,#ffffff45,#ffffff10);border:1px solid #ffffff80;display:grid;place-items:center;filter:drop-shadow(0 12px 22px #07391e55);animation:pulse 3.5s ease-in-out infinite}.shield span{font-size:39px}@keyframes pulse{50%{transform:translateY(-5px);filter:drop-shadow(0 18px 26px #07391e66)}}.visual-foot{position:relative;z-index:1;display:flex;align-items:center;gap:9px;color:#d7efdd;font-size:10px}.secure-dot{width:7px;height:7px;border-radius:50%;background:#a7efb8;box-shadow:0 0 0 4px #ffffff18}
+.main{padding:clamp(27px,5vw,58px);display:flex;flex-direction:column;justify-content:center;min-width:0}.mobile-brand{display:none}.topline{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:35px}.private-tag{display:inline-flex;align-items:center;gap:7px;background:#eff7f0;border:1px solid #e0eee3;color:#287849;border-radius:30px;padding:7px 10px;font-size:9px;font-weight:850;letter-spacing:.45px}.private-tag i{width:6px;height:6px;border-radius:50%;background:#2c9b57}.step{font-size:10px;color:#94a198;font-weight:750}.heading h2{font-size:27px;letter-spacing:-.9px;margin:0 0 7px}.heading p{font-size:12px;color:var(--muted);margin:0 0 28px;line-height:1.7}.field-label{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;font-size:10px;font-weight:850;color:#44564a}.field-wrap{position:relative}.field-wrap input{width:100%;height:51px;border:1px solid #dfe9e1;border-radius:12px;padding:0 48px 0 15px;background:#fbfdfb;color:var(--ink);font-size:13px;transition:.2s}.field-wrap input::placeholder{color:#a5b0a8}.field-wrap input:hover{border-color:#c6ddcc}.field-wrap input:focus{border-color:#69b481;box-shadow:0 0 0 4px #23834b12;outline:0;background:#fff}.eye{position:absolute;right:8px;top:7px;width:37px;height:37px;border:0;border-radius:9px;background:transparent;color:#829187;display:grid;place-items:center}.eye:hover{background:#edf6ef;color:var(--green)}.eye svg{width:18px;height:18px}.caps{font-size:10px;color:var(--amber);margin-top:7px;display:none}.caps.show{display:block}.options{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:15px 0 20px}.checkline{display:flex;align-items:center;gap:8px;color:#718076;font-size:10px}.checkline input{accent-color:var(--green);width:14px;height:14px;margin:0}.text-button{border:0;background:transparent;color:var(--green);font-size:10px;font-weight:800;padding:4px}.text-button:hover{text-decoration:underline}.submit{width:100%;height:49px;border:0;border-radius:12px;background:linear-gradient(100deg,#218149,#2e9a59);color:#fff;font-size:12px;font-weight:850;letter-spacing:.15px;box-shadow:0 8px 18px #23834b28;transition:.2s;display:flex;align-items:center;justify-content:center;gap:9px}.submit:hover{transform:translateY(-1px);box-shadow:0 11px 22px #23834b35}.submit:active{transform:translateY(0)}.submit:disabled{opacity:.7;cursor:wait;transform:none}.spinner{width:15px;height:15px;border:2px solid #ffffff55;border-top-color:#fff;border-radius:50%;display:none;animation:spin .7s linear infinite}.submit.loading .spinner{display:block}.submit.loading .btntext{opacity:.9}.notice{display:none;margin-top:14px;border-radius:11px;padding:11px 12px;font-size:10px;line-height:1.55;animation:noticeIn .2s ease}.notice.show{display:flex;gap:9px;align-items:flex-start}.notice.success{background:#edf8ef;border:1px solid #d7eddd;color:#267446}.notice.error{background:#fff1f1;border:1px solid #f2dddd;color:#b34d52}.notice.info{background:#f0f6fb;border:1px solid #dce9f4;color:#4d718d}@keyframes noticeIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}.notice-icon{font-size:14px;font-weight:900}.divider{height:1px;background:#edf1ee;margin:25px 0 17px}.help{display:flex;align-items:flex-start;gap:10px;color:#87938b;font-size:10px;line-height:1.7}.help-icon{width:28px;height:28px;flex:none;border-radius:9px;background:#f1f7f2;color:#43845a;display:grid;place-items:center;font-weight:900}.bottom{margin-top:27px;display:flex;justify-content:space-between;gap:12px;color:#a0aaa3;font-size:9px}.bottom a{color:#568466;text-decoration:none;font-weight:750}.bottom a:hover{text-decoration:underline}
+.modalback{position:fixed;inset:0;background:#14251b75;backdrop-filter:blur(5px);z-index:5;display:none;place-items:center;padding:20px}.modalback.show{display:grid}.modal{width:min(100%,390px);background:#fff;border-radius:18px;padding:22px;box-shadow:0 25px 70px #071b0e45;animation:appear .2s ease}.modal h3{font-size:16px;margin:0 0 7px}.modal p{font-size:11px;color:var(--muted);line-height:1.7;margin:0 0 17px}.modal-actions{display:flex;justify-content:flex-end;gap:8px}.smallbtn{border:1px solid var(--line);background:#fff;color:#526257;padding:9px 13px;border-radius:9px;font-size:10px;font-weight:800}.smallbtn.primary{background:var(--green);border-color:var(--green);color:#fff}
+@media(max-width:760px){body{padding:13px}.shell{grid-template-columns:1fr;max-width:470px;min-height:0;border-radius:23px}.visual{display:none}.main{padding:27px 23px 23px}.mobile-brand{display:flex;align-items:center;gap:9px;margin-bottom:27px;font-weight:850}.mobile-brand .brandmark{background:linear-gradient(145deg,#39a765,#176d3b);color:#fff}.mobile-brand small{display:block;font-size:8px;color:var(--muted);letter-spacing:1px}.topline{margin-bottom:23px}.heading h2{font-size:25px}.heading p{margin-bottom:23px}.bottom{margin-top:22px}}@media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;scroll-behavior:auto!important;transition-duration:.01ms!important}}
+</style>
+</head>
+<body>
+<div class="ambient" aria-hidden="true"><span class="orb one"></span><span class="orb two"></span><span class="orb three"></span></div>
+<main class="shell">
+<section class="visual" aria-label="Private panel security">
+  <div class="brand"><div class="brandmark">⌁</div><div>Verdant Cloud<small>NOTEBOOK CONTROL PANEL</small></div></div>
+  <div class="visual-copy"><div class="eyebrow">Private workspace</div><h1>Your panel.<br>Under your control.</h1><p>This workspace is restricted. Verify your credentials to access your projects, notebook sessions and automation controls.</p><div class="shield-stage"><div class="shield-ring"></div><div class="shield"><span>♙</span></div></div></div>
+  <div class="visual-foot"><span class="secure-dot"></span> Protected access · Secure session required</div>
+</section>
+<section class="main">
+  <div class="mobile-brand"><div class="brandmark">⌁</div><div>Verdant Cloud<small>NOTEBOOK CONTROL PANEL</small></div></div>
+  <div class="topline"><span class="private-tag"><i></i> PRIVATE PANEL</span><span class="step">SECURE SIGN IN</span></div>
+  <div class="heading"><h2>Welcome back</h2><p>Enter your panel password to continue to your private workspace.</p></div>
+  <form id="loginForm" autocomplete="on">
+    <label class="field-label" for="password">Panel password <span style="color:#9aa69e;font-weight:600">Required</span></label>
+    <div class="field-wrap"><input id="password" name="password" type="password" placeholder="Enter your password" autocomplete="current-password" required minlength="1" autofocus><button class="eye" type="button" id="togglePassword" aria-label="Show password" title="Show password"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button></div>
+    <div id="twofaWrap" style="display:none;margin-top:14px"><label class="field-label" for="code">Two-factor code <span id="twofaHint" style="color:#9aa69e;font-weight:600">Required</span></label><div class="field-wrap"><input id="code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit authenticator code" maxlength="8"></div></div>
+    <div class="caps" id="capsWarning">Caps Lock is on. Check your password before continuing.</div>
+    <div class="options"><label class="checkline"><input type="checkbox" id="showCapsHint" checked> Show keyboard warnings</label><button class="text-button" type="button" id="forgot">Forgot password?</button></div>
+    <button class="submit" id="submitBtn" type="submit"><span class="spinner"></span><span class="btntext">Unlock private panel&nbsp; →</span></button>
+    <div class="notice" id="notice" role="status" aria-live="polite"><span class="notice-icon" id="noticeIcon">!</span><span id="noticeText"></span></div>
+  </form>
+  <div class="divider"></div>
+  <div class="help"><span class="help-icon">i</span><span><b style="color:#526257">Access is restricted.</b><br>Only an authorized account can open this control panel. If you did not receive access, contact the panel owner.</span></div>
+  <div class="bottom"><span>© <span id="year"></span> Verdant Cloud</span><span>Protected workspace · <a href="#" id="securityInfo">Security info</a></span></div>
+</section>
+</main>
+<div class="modalback" id="modalback"><div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><h3 id="modalTitle">Password recovery</h3><p id="modalText"></p><div class="modal-actions"><button class="smallbtn primary" id="modalClose">Got it</button></div></div></div>
+<script>
+/*
+  BACKEND INTEGRATION:
+  1) Set AUTH_ENDPOINT to your server login endpoint.
+  2) The endpoint must verify the password server-side, rate-limit failed attempts,
+     and set a Secure + HttpOnly + SameSite cookie session.
+  3) On success return JSON: { "ok": true }.
+  4) The protected dashboard must independently validate that session on every request.
+  Never put a real password or password hash in this HTML file.
+*/
+const AUTH_ENDPOINT = "/api/v1/auth/login";
+const NEXT_PAGE = "/"; // The protected dashboard route.
+const form=document.getElementById("loginForm"),password=document.getElementById("password"),submitBtn=document.getElementById("submitBtn"),notice=document.getElementById("notice"),noticeText=document.getElementById("noticeText"),noticeIcon=document.getElementById("noticeIcon"),capsWarning=document.getElementById("capsWarning"),modalback=document.getElementById("modalback");
+document.getElementById("year").textContent=new Date().getFullYear();
+function showNotice(type,title,detail){notice.className="notice show "+type;noticeIcon.textContent=type==="success"?"✓":type==="error"?"!":"i";noticeText.innerHTML="<b>"+escapeHTML(title)+"</b><br>"+escapeHTML(detail)}
+function escapeHTML(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+function loading(on){submitBtn.disabled=on;submitBtn.classList.toggle("loading",on);submitBtn.querySelector(".btntext").textContent=on?"Verifying credentials…":"Unlock private panel  →"}
+document.getElementById("togglePassword").addEventListener("click",()=>{const show=password.type==="password";password.type=show?"text":"password";document.getElementById("togglePassword").setAttribute("aria-label",show?"Hide password":"Show password");password.focus()});
+password.addEventListener("keydown",e=>{if(document.getElementById("showCapsHint").checked)capsWarning.classList.toggle("show",e.getModifierState&&e.getModifierState("CapsLock"))});
+password.addEventListener("keyup",e=>{if(document.getElementById("showCapsHint").checked)capsWarning.classList.toggle("show",e.getModifierState&&e.getModifierState("CapsLock"))});
+document.getElementById("showCapsHint").addEventListener("change",e=>{if(!e.target.checked)capsWarning.classList.remove("show")});
+const code=document.getElementById("code"),twofaWrap=document.getElementById("twofaWrap");
+function need2fa(on,detail){twofaWrap.style.display=on?"block":"none";document.getElementById("twofaHint").textContent=on?"Required":"Optional";if(on){code.focus()}if(detail)showNotice("info","Two-factor required",detail)}
+form.addEventListener("submit",async e=>{
+  e.preventDefault();
+  const value=password.value;
+  if(!value.trim()){showNotice("error","Password required","Enter your panel password to continue.");password.focus();return}
+  loading(true);notice.className="notice";
+  try{
+    const response=await fetch(AUTH_ENDPOINT,{method:"POST",headers:{"Content-Type":"application/json","Accept":"application/json"},credentials:"include",body:JSON.stringify({password:value,code:code.value.trim()})});
+    let data={};try{data=await response.json()}catch(_){}
+    if(response.ok&&data.ok===true){
+      showNotice("success","Access verified","Your secure session is ready. Opening the panel…");
+      password.value="";code.value="";
+      setTimeout(()=>{window.location.assign(NEXT_PAGE)},450);
+      return;
+    }
+    if(data&&data.totp){need2fa(true,"Enter the current 6-digit code from your authenticator app, then submit again.");showNotice("info","Two-factor required","The password was accepted. Enter your authenticator code to finish signing in.");return}
+    if(response.status===401||response.status===403){showNotice("error","Access denied","The password was not accepted. Check it and try again.");password.select();return}
+    if(response.status===429){
+      const wait=Number(data&&data.retry_in)||0;
+      showNotice("error","Too many attempts",wait?("Wait "+wait+" seconds before trying again."):"Too many failed attempts. Wait a minute and try again.");
+      return;
+    }
+    showNotice("error","Verification unavailable",(data&&(data.error||data.message))||"The authentication service returned an unexpected response. Try again later.");
+  }catch(err){
+    showNotice("error","Cannot reach authentication server","No response was received. Check your connection or backend service, then try again.");
+  }finally{loading(false)}
+});
+fetch("/api/v1/auth/status",{credentials:"same-origin",headers:{"Accept":"application/json"}}).then(r=>r.json()).then(d=>{if(d&&d.authed){window.location.replace(NEXT_PAGE)}}).catch(()=>{});
+function openModal(title,text){document.getElementById("modalTitle").textContent=title;document.getElementById("modalText").textContent=text;modalback.classList.add("show")}
+document.getElementById("forgot").addEventListener("click",()=>openModal("Password recovery","For security, password reset is handled by the panel owner or your server-side recovery flow. No password is sent by email from this page."));
+document.getElementById("securityInfo").addEventListener("click",e=>{e.preventDefault();openModal("Security information","This page is only the sign-in interface. Real protection requires server-side password verification, HTTPS, rate limiting, secure HttpOnly session cookies, and access checks on every protected page and API route.")});
+document.getElementById("modalClose").addEventListener("click",()=>modalback.classList.remove("show"));modalback.addEventListener("click",e=>{if(e.target===modalback)modalback.classList.remove("show")});document.addEventListener("keydown",e=>{if(e.key==="Escape")modalback.classList.remove("show")});
+</script>
+</body>
+</html>

@@ -44,6 +44,7 @@ from contextlib import suppress
 import monitor
 import nodeview
 import projects as projectmod
+import sessions
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # AI + proxy routes live in their own module. A missing dependency or a bad
@@ -242,6 +243,7 @@ LAST_CLEAN = {"at": 0, "files": 0, "bytes": 0, "log_lines": 0,
 DEFAULT_SETTINGS = {
     "ntfy_topic": NTFY_TOPIC,
     "kaggle_ref": KAGGLE_REF,
+    "kaggle_ref_b": "",
     "cleanup_seconds": 300,
     "sync_seconds": 300,
     "require_key": True,
@@ -642,6 +644,37 @@ def store_save(force: bool = False) -> bool:
 def settings() -> dict:
     with STORE_LOCK:
         return dict(STORE["settings"])
+
+
+def settings_public() -> dict:
+    """Settings safe to hand to a browser.
+
+    Even an authenticated owner does not need the TOTP secret, the hook tokens
+    or the lane bootstrap keys in the DOM: those are credentials, and a page
+    that carries them can leak them through a screenshot, an extension or a
+    saved copy. The UI gets the shape (is 2FA on, how many hooks) and nothing
+    that can be replayed.
+    """
+    out = dict(settings())
+    out["totp_secret"] = ""
+    out["totp_enabled"] = bool(settings().get("totp_secret"))
+    out["hook_tokens"] = {}
+    out["hook_token_count"] = len(settings().get("hook_tokens") or {})
+    out["lane_keys"] = {}
+    # Device records are keyed by a hash of the device token. The hash is not
+    # the token, but it is still credential material and the UI reads devices
+    # from /api/v1/auth/devices, which returns only safe rows.
+    out["devices"] = {}
+    out["device_count"] = len(settings().get("devices") or {})
+    hooks_out = []
+    for h in (out.get("webhooks") or []):
+        if not isinstance(h, dict):
+            continue
+        row = dict(h)
+        row.pop("token", None)
+        hooks_out.append(row)
+    out["webhooks"] = hooks_out
+    return out
 
 
 # A one-shot bootstrap code is right for a host you touch once. A lane that has
@@ -1867,17 +1900,22 @@ KAGGLE_COOL_MIN = 20
 
 
 def node_slots() -> list[str]:
-    """One notebook, one slug. Olivia's rule, and Kaggle's own physics.
+    """The notebook slots, A and B.
 
-    Saving a slug queues a cancel against the run that was already there, and
-    the cancel lands minutes later. A second slug never escaped that: the
-    scheduler is account-wide, so the backup only gave it a second target.
-    The panel now keeps one notebook and pushes it only when it is confirmed
-    dead, with a cooldown after every push. There is no cancel call anywhere
-    in this file — Kaggle's cancel is not ours to send, and every attempt to
-    send one has come back as an error while the run kept going.
+    They are two slugs on one Kaggle account. They never run work at the same
+    time: B is pushed only after A is confirmed gone. Kaggle's scheduler is
+    account-wide, so pushing beside a healthy A is how a handover becomes a
+    cancellation. There is no cancel call anywhere in this file — the save
+    itself is what queues Kaggle's cancel, and that is not ours to send early.
     """
-    return [kaggle_ref()]
+    out = [kaggle_ref()]
+    try:
+        b = kaggle_ref_b()
+        if b and b != out[0]:
+            out.append(b)
+    except Exception:
+        pass
+    return out
 
 
 def kaggle_cool() -> int:
@@ -1943,6 +1981,40 @@ def kaggle_ref() -> str:
     return settings().get("kaggle_ref") or KAGGLE_REF
 
 
+def kaggle_ref_b() -> str:
+    """The standby notebook, or "" when none is configured.
+
+    There is deliberately no derived default. Inventing `owner/slug-b` would
+    make the panel poll, and eventually push, a notebook nobody created — a
+    save against a slug that does not exist still costs a scheduler slot, and
+    an A/B pair that is half real is worse than no pair at all. Until an
+    operator names the standby, the single-slot watchdog stays in charge.
+    """
+    return str(settings().get("kaggle_ref_b") or "").strip()
+
+
+def session_ab() -> dict:
+    """The A/B ledger, repaired in place against the current refs."""
+    st = sessions.ensure(STORE, kaggle_ref(), kaggle_ref_b())
+    a_ref = str((st.get("slots") or {}).get("a", {}).get("ref") or "")
+    b_ref = str((st.get("slots") or {}).get("b", {}).get("ref") or "")
+    st["configured"] = bool(a_ref and b_ref)
+    st["effective"] = bool(st.get("enabled", True)) and st["configured"]
+    return st
+
+
+def session_ab_save() -> None:
+    store_save(True)
+
+
+def session_ab_summary() -> dict:
+    return sessions.summary(session_ab())
+
+
+def session_ab_slot(ref: str) -> str:
+    return sessions.slot_for_ref(session_ab(), ref)
+
+
 def kaggle_status(ttl: int = 45):
     """Kernel status, cached.
 
@@ -1978,11 +2050,11 @@ def notebook_text(ref: str = "", role: str = "primary") -> str:
     return open(path).read() if os.path.exists(path) else ""
 
 
-def kaggle_push(ref: str = "", force: bool = False):
-    """Save and run the one notebook.
+def kaggle_push(ref: str = "", force: bool = False, role: str = "primary"):
+    """Save and run one notebook slot.
 
     A push is a save, and Kaggle answers a save with a cancel against the
-    previous run. That is why this refuses to push while the notebook is
+    previous run. That is why this refuses to push while the target notebook is
     RUNNING: the only thing a second save can do to a live session is kill it.
     `force` is for a human who has decided the session is a zombie; the
     watchdog never sets it. Every push, forced or not, starts the cooldown.
@@ -1992,14 +2064,16 @@ def kaggle_push(ref: str = "", force: bool = False):
         return 429, {"error": f"kaggle cooling down, {cool}s left",
                      "cool_until": int(settings().get("kaggle_cool_until") or 0)}
     ref = (ref or kaggle_ref()).strip()
-    if ref != kaggle_ref():
-        return 400, {"error": "one notebook only", "ref": kaggle_ref()}
+    if ref not in node_slots():
+        return 400, {"error": "unknown notebook slot", "ref": ref,
+                     "slots": node_slots()}
     if not force:
         _c, state = kaggle_status_ref(ref, ttl=5)
         st = str((state or {}).get("status") if isinstance(state, dict) else state)
         if st.upper() == "RUNNING":
             return 409, {"error": "already running", "ref": ref, "status": st}
-    role = "primary"
+    if role not in ("primary", "standby", "active"):
+        role = "standby" if ref != kaggle_ref() else "primary"
     text = notebook_text(ref, role)
     if not text:
         return 0, {"error": "notebook template missing from image"}
@@ -2988,6 +3062,9 @@ ENDPOINTS_SPEC = [
     ("GET", "/api/v1/node/channels", "session", "every reverse channel, one per lane"),
     ("POST", "/api/v1/ping", "token", "node keepalive"),
     ("GET", "/api/v1/kaggle/status", "session", "kernel status"),
+    ("GET", "/api/v1/runtime/sessions", "session", "A/B session ledger, roles and remaining time"),
+    ("POST", "/api/v1/runtime/sessions/action", "session", "rotate, stop, enable or disable A/B"),
+    ("POST", "/api/v1/runtime/sessions/settings", "session", "handover window, retry budget, standby ref"),
     ("POST", "/api/v1/kaggle/push", "session", "push a fresh version"),
     ("POST", "/api/v1/kaggle/cool", "session", "block kaggle pushes during a throttle window"),
     ("GET", "/api/v1/actions", "session", "AI lane runs on GitHub Actions"),
@@ -6852,6 +6929,37 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _session_cookie(self, token: str, max_age: int = None) -> str:
+        """The session cookie, marked Secure whenever the request is HTTPS.
+
+        Render terminates TLS at the edge and forwards the original scheme in
+        X-Forwarded-Proto, so the panel knows the client is on HTTPS even
+        though the socket in front of it is plain HTTP. Local staging stays
+        non-Secure so a plain-http smoke test can still log in.
+        """
+        if max_age is None:
+            max_age = SESSION_TTL
+        proto = str(self.headers.get("X-Forwarded-Proto") or "").lower()
+        https = proto == "https" or (not proto and SELF_URL.startswith("https://"))
+        secure = "; Secure" if https else ""
+        return ("nx_session=%s; Path=/; HttpOnly; SameSite=Lax; "
+                "Max-Age=%d%s" % (token, max_age, secure))
+
+    def _page(self, name: str, ctype="text/html; charset=utf-8"):
+        """Serve one of the supplied design files byte for byte."""
+        file_path = os.path.join(HERE, name)
+        if not os.path.isfile(file_path):
+            return self._json(404, {"error": "%s missing" % name})
+        try:
+            body = open(file_path, "rb").read()
+        except OSError as e:
+            return self._json(500, {"error": str(e)})
+        return self._send(200, body, ctype, {"Cache-Control": "no-store"})
+
+    def _redirect(self, to: str):
+        return self._send(303, b"", "text/html; charset=utf-8",
+                          {"Location": to, "Cache-Control": "no-store"})
+
     def _send(self, code, body: bytes, ctype="application/json", extra=None):
         # A browser that navigates away mid-response is not a server error.
         # Writing to a closed socket raised BrokenPipeError, which the caller's
@@ -7142,7 +7250,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if not self._origin_ok(path):
             return self._send(403, b"", "application/json", {})
-        if path in ("/", "/status", "/api/v1/status", "/api/v1/health"):
+        if path in ("/", "/login", "/project", "/classic",
+                    "/status", "/api/v1/status", "/api/v1/health"):
             return self._send(200, b"", "text/html; charset=utf-8",
                               {"Cache-Control": "no-store"})
         return self._send(405, b"", "application/json", {})
@@ -7181,7 +7290,8 @@ class Handler(BaseHTTPRequestHandler):
         if (settings().get("maintenance") and not self._authed()
                 and not path.startswith(("/api/v1/health", "/status",
                                          "/api/v1/status", "/assets/",
-                                         "/api/v1/auth/"))):
+                                         "/api/v1/auth/",
+                                         "/login"))):
             return self._send(503, maintenance_page().encode("utf-8"),
                               "text/html; charset=utf-8",
                               {"Cache-Control": "no-store", "Retry-After": "120"})
@@ -7193,7 +7303,23 @@ class Handler(BaseHTTPRequestHandler):
             if airoutes.handle(self, path, "GET"):
                 return
 
+        # ---- new shell: supplied designs, same authoritative backend ------
+        # The three supplied pages are served as files, not rebuilt from
+        # templates: the design files stay the design. Only /classic keeps the
+        # old index.html + ui.js pair, so a cutover is one URL away from rollback.
+        if path in ("/login", "/login.html"):
+            return self._page("login.html")
         if path in ("/", "/index.html"):
+            if not self._authed():
+                return self._redirect("/login")
+            return self._page("verdant.html")
+        if path in ("/project", "/project/"):
+            if not self._authed():
+                return self._redirect("/login")
+            return self._page("project.html")
+        if path in ("/classic", "/classic/"):
+            if not self._authed():
+                return self._redirect("/login")
             page = ui_page()
             if not page:
                 return self._json(500, {"error": "index.html missing"})
@@ -7201,6 +7327,16 @@ class Handler(BaseHTTPRequestHandler):
                               "text/html; charset=utf-8",
                               {"Cache-Control": "no-store",
                                "X-Nexora-Ui-Rev": str(ui_bundle()["rev"])})
+        if path in ("/verdant.js", "/project.js"):
+            if not self._authed():
+                return self._json(401, {"error": "auth"})
+            name = path.lstrip("/")
+            file_path = os.path.join(HERE, name)
+            if not os.path.isfile(file_path):
+                return self._json(404, {"error": "missing"})
+            return self._send(200, open(file_path, "rb").read(),
+                              "application/javascript; charset=utf-8",
+                              {"Cache-Control": "no-store"})
         if path.startswith("/assets/"):
             # Panel-owned assets. Only files that live directly in HERE and
             # carry an allowlisted extension are reachable; no traversal.
@@ -7522,7 +7658,7 @@ class Handler(BaseHTTPRequestHandler):
                                             reverse=True)[:5]},
                 "projects": project_list(), "stats": stats(),
                 "logs": list(LOGS)[-120:], "endpoints": ENDPOINTS,
-                "settings": settings(),
+                "settings": settings_public(),
             })
         if path == "/api/v1/logs":
             return self._json(200, {"logs": list(LOGS)[-500:]})
@@ -7613,7 +7749,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, row)
 
         if path == "/api/v1/settings":
-            return self._json(200, {"settings": settings()})
+            return self._json(200, {"settings": settings_public()})
         if path == "/api/v1/node/template":
             text = notebook_text()
             return self._json(200, {
@@ -7640,6 +7776,18 @@ class Handler(BaseHTTPRequestHandler):
                                     "live": live[0]["ref"] if live else "",
                                     "cool_left": kaggle_cool(),
                                     "slots": slots})
+        if path == "/api/v1/runtime/sessions":
+            if not self._authed():
+                return self._json(401, {"error": "auth"})
+            out = session_ab_summary()
+            out["ref_a"] = kaggle_ref()
+            out["ref_b"] = kaggle_ref_b()
+            out["kaggle_ref"] = kaggle_ref()
+            out["cool_left"] = kaggle_cool()
+            out["node_url"] = NODE.get("url") or ""
+            out["node_host"] = NODE.get("host") or ""
+            out["node_at"] = NODE.get("last_seen") or 0
+            return self._json(200, out)
         if path == "/api/v1/metrics":
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             want = (q.get("probes") or ["1"])[0] not in ("0", "false", "no")
@@ -8143,7 +8291,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "authenticated": True,
                                     "session": token, "device": device,
                                     "user": {"name": "admin", "role": "owner"}},
-                              {"Set-Cookie": f"nx_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}"})
+                              {"Set-Cookie": self._session_cookie(token)})
 
         if path == "/api/v1/auth/device":
             ip = self.client_address[0]
@@ -8163,7 +8311,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "ua": str(self.headers.get("User-Agent") or "")[:160]}
             audit("login.device", ip)
             return self._json(200, {"ok": True, "authenticated": True, "session": token},
-                              {"Set-Cookie": f"nx_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL}"})
+                              {"Set-Cookie": self._session_cookie(token)})
 
         if path == "/api/v1/auth/devices":
             if not self._authed():
@@ -8248,40 +8396,54 @@ class Handler(BaseHTTPRequestHandler):
             if lane_in and lane_in not in ("primary", "backup"):
                 NODE["lane"] = lane_in
             NODE["last_seen"] = int(time.time())
-            sessions = NODE.setdefault("_sessions", {})
+            sess_map = NODE.setdefault("_sessions", {})
+            ref_in = str(body.get("ref") or "")
+            role_in = str(body.get("role") or "primary")
+            started_in = int(body.get("started") or 0)
             if url_in:
-                sessions[url_in] = {
+                sess_map[url_in] = {
                     "url": url_in, "user": body.get("user") or "",
                     "pass": body.get("pass") or "",
                     "host": body.get("host") or "", "at": int(time.time()),
-                    "started": int(body.get("started") or 0),
+                    "started": started_in,
                     # which kernel slot this session belongs to, so the panel
                     # can say "primary is live" instead of guessing
-                    "ref": str(body.get("ref") or ""),
-                    "role": str(body.get("role") or "primary"),
+                    "ref": ref_in,
+                    "role": role_in,
                 }
-                if len(sessions) > 8:
-                    for old in sorted(sessions.values(), key=lambda x: x["at"])[:-8]:
-                        sessions.pop(old["url"], None)
+                if len(sess_map) > 8:
+                    for old in sorted(sess_map.values(), key=lambda x: x["at"])[:-8]:
+                        sess_map.pop(old["url"], None)
                 # only a strictly newer boot takes the card. Sessions from the
                 # pre-`started` notebook report 0 and can never promote, so a
                 # stale session that keeps its old tunnel alive cannot win.
-                cur = sessions.get(NODE.get("url") or "") or {}
+                cur = sess_map.get(NODE.get("url") or "") or {}
                 if not NODE.get("url") or cur.get("url") is None:
-                    NODE.update({"url": url_in, "user": sessions[url_in].get("user") or "",
-                                 "pass": sessions[url_in].get("pass") or "",
-                                 "host": sessions[url_in].get("host") or ""})
+                    NODE.update({"url": url_in, "user": sess_map[url_in].get("user") or "",
+                                 "pass": sess_map[url_in].get("pass") or "",
+                                 "host": sess_map[url_in].get("host") or ""})
                     promoted = True
                 elif url_in != NODE.get("url"):
-                    if (sessions[url_in].get("started") or 0) > (cur.get("started") or 0):
-                        NODE.update({"url": url_in, "user": sessions[url_in].get("user") or "",
-                                     "pass": sessions[url_in].get("pass") or "",
-                                     "host": sessions[url_in].get("host") or ""})
+                    if (sess_map[url_in].get("started") or 0) > (cur.get("started") or 0):
+                        NODE.update({"url": url_in, "user": sess_map[url_in].get("user") or "",
+                                     "pass": sess_map[url_in].get("pass") or "",
+                                     "host": sess_map[url_in].get("host") or ""})
                         promoted = True
                     else:
                         NODE["at"] = int(time.time())
                         return self._json(200, {"ok": True, "ignored": "older session",
                                                 "primary": NODE.get("url")})
+                if ref_in:
+                    try:
+                        ab = session_ab()
+                        slot = sessions.note_ingest(ab, ref_in, url_in,
+                                                    started_in, role_in)
+                        if slot:
+                            session_ab_save()
+                            log(f"session {slot.upper()}: {ref_in} checked in "
+                                f"via {url_in[:48]}")
+                    except Exception as e:
+                        log(f"session ingest: {e}", "WARN")
             NODE["at"] = int(time.time())
             changed = bool(body.get("url")) and body.get("url") != NODE.get("_saved_url")
             due = time.time() - float(NODE.get("_saved_at") or 0) > 1800
@@ -8295,8 +8457,22 @@ class Handler(BaseHTTPRequestHandler):
             if promoted and NODE.get("url"):
                 _RESUME["url"] = NODE["url"]
                 _RESUME["at"] = time.time()
-                threading.Thread(target=resume_hosted, args=(NODE["url"],),
-                                 daemon=True).start()
+                # During an A/B handover the standby is allowed to check in,
+                # but no project starts until session_tick has verified its
+                # health and promoted it. Otherwise the old session could
+                # still be running the same bot and both would hold a copy.
+                hand = {}
+                try:
+                    hand = session_ab().get("handover") or {}
+                except Exception:
+                    pass
+                if hand and hand.get("to") == sessions.slot_for_ref(
+                        session_ab(), ref_in):
+                    log(f"session: {ref_in} is the handover target — "
+                        "waiting for health before resuming projects")
+                else:
+                    threading.Thread(target=resume_hosted, args=(NODE["url"],),
+                                     daemon=True).start()
             return self._json(200, {"ok": True})
 
         if path == "/api/v1/ping":
@@ -8518,10 +8694,73 @@ class Handler(BaseHTTPRequestHandler):
                 ("committed" if ok else "commit failed")))
             return self._json(200, {"ref": ref, "bytes": len(text),
                                     "changed": not same, "committed": bool(ok)})
+        if path == "/api/v1/runtime/sessions/action":
+            if not self._authed():
+                return self._json(401, {"error": "auth"})
+            action = str(body.get("action") or "").strip().lower()
+            st = session_ab()
+            if action in ("rotate", "switch", "start"):
+                if action == "start" and str(body.get("slot") or "") == st.get("active"):
+                    return self._json(409, {"error": "that session is already active",
+                                            "active": st.get("active")})
+                st["force_rotate"] = True
+                hand = st.get("handover") or {}
+                if hand and hand.get("phase") in ("degraded", "retrying"):
+                    st["handover"] = None
+                session_ab_save()
+                audit("session.rotate", "manual")
+                threading.Thread(target=session_tick_guarded, daemon=True).start()
+                return self._json(200, {"ok": True, "queued": True,
+                                        "active": st.get("active"),
+                                        "note": "handover queued"})
+            if action == "stop":
+                return self._json(501, {
+                    "error": "Kaggle has no supported stop call",
+                    "note": "A session ends itself at its 12 h cap. Use Rotate "
+                            "to move to the other slot, or let it expire."})
+            if action == "enable":
+                st["enabled"] = True
+                st["force_rotate"] = False
+                st["handover"] = None
+                session_ab_save()
+                return self._json(200, {"ok": True, "summary": session_ab_summary()})
+            if action == "disable":
+                st["enabled"] = False
+                st["force_rotate"] = False
+                session_ab_save()
+                return self._json(200, {"ok": True, "summary": session_ab_summary()})
+            return self._json(400, {"error": "unknown action",
+                                    "allowed": ["rotate", "stop", "enable", "disable"]})
+
+        if path == "/api/v1/runtime/sessions/settings":
+            if not self._authed():
+                return self._json(401, {"error": "auth"})
+            st = session_ab()
+            for key in ("enabled",):
+                if key in body:
+                    st[key] = bool(body.get(key))
+            for key in ("rotate_after_s", "session_max_s", "retry_limit",
+                        "retry_gap_s", "verify_timeout_s"):
+                if key in body:
+                    try:
+                        st[key] = max(60, min(86400, int(body.get(key))))
+                    except (TypeError, ValueError):
+                        return self._json(400, {"error": f"bad {key}"})
+            ref_b = str(body.get("ref_b") or "").strip()
+            if ref_b:
+                if "/" not in ref_b or len(ref_b) > 120:
+                    return self._json(400, {"error": "ref_b must be owner/slug"})
+                with STORE_LOCK:
+                    STORE["settings"]["kaggle_ref_b"] = ref_b
+            session_ab_save()
+            return self._json(200, {"ok": True, "summary": session_ab_summary(),
+                                    "ref_b": kaggle_ref_b()})
+
         if path == "/api/v1/kaggle/push":
             want = str(body.get("ref") or "").strip()
             force = bool(body.get("force"))
-            code, data = kaggle_push(want, force=force)
+            role = "standby" if want and want == kaggle_ref_b() else "primary"
+            code, data = kaggle_push(want, force=force, role=role)
             status = code if code in (200, 400, 409, 429) else 502
             return self._json(status, {"code": code, "ref": want or kaggle_ref(),
                                        "result": data, "slots": node_slots(),
@@ -8654,7 +8893,7 @@ class Handler(BaseHTTPRequestHandler):
                 STORE["settings"].update(upd)
             store_save(force=True)
             log(f"settings updated: {', '.join(upd) or 'none'}")
-            return self._json(200, {"settings": settings()})
+            return self._json(200, {"settings": settings_public()})
 
         if path.startswith("/api/v1/projects/"):
             parts = [x for x in path.split("/") if x][3:]
@@ -8891,6 +9130,251 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+def _session_status(st: dict, name: str) -> str:
+    row = (st.get("slots") or {}).get(name) or {}
+    return str(row.get("status") or "UNKNOWN").upper()
+
+
+def _session_push(st: dict, now: int) -> dict:
+    """Push the handover target, once. The ledger records every attempt."""
+    hand = st.get("handover") or {}
+    target = hand.get("to") or ""
+    row = (st.get("slots") or {}).get(target) or {}
+    ref = str(row.get("ref") or "")
+    if not ref:
+        hand["phase"] = "degraded"
+        hand["error"] = "no standby notebook configured"
+        store_save(True)
+        return {"ok": False, "error": hand["error"]}
+    sessions.attempt(st, now)
+    sessions.mark_status(st, target, "QUEUED", "", 0, now)
+    store_save(True)
+    code, data = kaggle_push(ref, role="standby")
+    version = (data or {}).get("versionNumber") if isinstance(data, dict) else 0
+    if code == 200 and version:
+        started = int(now)
+        row["started"] = started
+        row["stop_at"] = started + int(st.get("session_max_s") or 43200)
+        row["last_seen"] = 0
+        row["url"] = ""
+        row["version"] = int(version)
+        sessions.mark_status(st, target, "QUEUED", "", version, now)
+        log(f"session: warm push {target.upper()} {ref} v{version}")
+        notify(f"Session {target.upper()} pushed — waiting for it to come up",
+               "Run Way sessions", "default")
+        store_save(True)
+        return {"ok": True, "slot": target, "version": version}
+    err = ""
+    if isinstance(data, dict):
+        err = str(data.get("error") or data.get("message") or data)
+    else:
+        err = str(data)
+    exhausted = sessions.fail(st, err or f"push failed ({code})", now)
+    hand = st.get("handover") or {}
+    if exhausted:
+        hand["phase"] = "degraded"
+        log(f"session: handover degraded after {hand.get('attempts')} attempts: {err}", "WARN")
+        notify(f"Session handover failed — degraded: {err[:140]}",
+               "Run Way sessions", "high")
+    else:
+        log(f"session: push {target} failed ({code}): {err[:160]} — retrying", "WARN")
+    store_save(True)
+    return {"ok": False, "slot": target, "error": err, "degraded": exhausted}
+
+
+def session_tick() -> dict:
+    """One A/B reconciliation pass. The lease holder is the only caller."""
+    if not is_leader():
+        return {"ok": True, "skipped": "not leader"}
+    st = session_ab()
+    if not st.get("effective"):
+        return {"ok": True, "enabled": False,
+                "reason": "standby notebook not configured"}
+    now = int(time.time())
+    for name in ("a", "b"):
+        row = (st.get("slots") or {}).get(name)
+        if not row or not row.get("ref"):
+            continue
+        code, payload = kaggle_status_ref(row["ref"], ttl=120)
+        status = "UNKNOWN"
+        failure = ""
+        version = 0
+        if isinstance(payload, dict):
+            status = payload.get("status") or payload.get("state") or "UNKNOWN"
+            failure = payload.get("failure") or payload.get("error") or ""
+            version = payload.get("versionNumber") or 0
+        else:
+            status = str(payload)
+        sessions.mark_status(st, name, status, str(failure), version, now)
+
+    hand = st.get("handover")
+    active = st.get("active") or "a"
+    arow = (st.get("slots") or {}).get(active) or {}
+    status = _session_status(st, active)
+    seen = int(arow.get("last_seen") or 0)
+    # A poll is not an answer. Ask the active node once when the ledger has
+    # gone quiet, so a healthy tunnel is not mistaken for a zombie.
+    if not hand and status == "RUNNING" and (not seen or now - seen > 240):
+        code, health = node_forward("/health", timeout=8)
+        if code == 200 and isinstance(health, dict) and health.get("ok"):
+            arow["last_seen"] = now
+            seen = now
+    stale = now - seen if seen else 10 ** 9
+
+    if hand:
+        phase = str(hand.get("phase") or "")
+        target = hand.get("to") or ""
+        trow = (st.get("slots") or {}).get(target) or {}
+        old = (st.get("slots") or {}).get(hand.get("from") or "") or {}
+        tseen = int(trow.get("last_seen") or 0)
+        tstatus = _session_status(st, target)
+        if phase == "armed":
+            # Wait until the active slot is confirmed gone before saving the
+            # standby. A push is a save, and a save cancels the account's
+            # current run — the exact thing this handover is trying to avoid.
+            expired = (int(arow.get("stop_at") or 0)
+                       and now > int(arow["stop_at"]) + 120)
+            zombie = (str(hand.get("reason") or "") == "zombie"
+                      and seen and now - seen > 1200)
+            gone = sessions.is_dead(status) or expired or zombie
+            if not gone:
+                hand["status"] = status
+                return {"ok": True, "phase": "armed",
+                        "waiting_for": hand.get("from"),
+                        "status": status}
+            hand["phase"] = "starting"
+            hand["started"] = now
+            store_save(True)
+            log(f"session: {str(hand.get('from')).upper()} is gone — "
+                f"pushing standby {str(target).upper()}")
+            _session_push(st, now)
+        elif phase == "starting":
+            if tseen and now - tseen < 180:
+                hand["phase"] = "waiting"
+                log(f"session: {target.upper()} checked in — waiting for "
+                    f"{str(hand.get('from')).upper()} to stop")
+                store_save(True)
+            elif sessions.is_alive(tstatus) and tstatus != "QUEUED":
+                # Running but not talking yet: give the tunnel time to appear.
+                pass
+            elif now - int(hand.get("started") or now) > int(st.get("verify_timeout_s") or 600):
+                exhausted = sessions.fail(st, "standby did not check in", now)
+                if exhausted:
+                    (st.get("handover") or {})["phase"] = "degraded"
+                    notify("Session handover: standby never checked in",
+                           "Run Way sessions", "high")
+                store_save(True)
+        elif phase == "waiting":
+            old_alive = sessions.is_alive(_session_status(st, hand.get("from") or ""))
+            old_seen = int(old.get("last_seen") or 0)
+            old_expired = int(old.get("stop_at") or 0) and now > int(old["stop_at"]) + 120
+            if not old_alive or old_expired or (old_seen and now - old_seen > 240):
+                hand["phase"] = "verifying"
+                hand["verify_at"] = now
+                store_save(True)
+        elif phase in ("verifying", "retrying"):
+            if phase == "retrying":
+                # A standby that is already running does not need another
+                # push; a second save would only cancel it. Re-check health.
+                if sessions.is_alive(tstatus) and tseen and now - tseen < 300:
+                    hand["phase"] = "verifying"
+                    hand["verify_at"] = now
+                    store_save(True)
+                    return {"ok": True, "phase": "verifying"}
+                if int(hand.get("attempts") or 0) >= int(st.get("retry_limit") or 3):
+                    hand["phase"] = "degraded"
+                    store_save(True)
+                    return {"ok": False, "degraded": True}
+                if now < int(hand.get("next_at") or 0):
+                    return {"ok": True, "waiting": "retry"}
+                _session_push(st, now)
+                return {"ok": True, "pushed": target}
+            code, health = node_forward("/health", timeout=10)
+            if code == 200 and isinstance(health, dict) and health.get("ok"):
+                url = str(trow.get("url") or NODE.get("url") or "")
+                out = sessions.promote(st, now)
+                store_save(True)
+                log(f"session: {out['to'].upper()} is active — "
+                    f"{out['from'].upper()} retired · resuming projects")
+                notify(f"Session {out['to'].upper()} is now active",
+                       "Run Way sessions", "default")
+                threading.Thread(target=resume_hosted, args=(url,),
+                                 daemon=True).start()
+                return {"ok": True, "promoted": out}
+            if now - int(hand.get("verify_at") or now) > int(st.get("verify_timeout_s") or 600):
+                exhausted = sessions.fail(st, f"health check failed ({code})", now)
+                if exhausted:
+                    (st.get("handover") or {})["phase"] = "degraded"
+                    notify("Session handover: standby health check failed",
+                           "Run Way sessions", "high")
+                store_save(True)
+        elif phase == "degraded":
+            # Leave the ledger in place so the UI can show why. A manual
+            # rotate clears it; the loop does not spin on a dead slot.
+            return {"ok": False, "degraded": True, "error": hand.get("error") or ""}
+        return {"ok": True, "phase": (st.get("handover") or {}).get("phase")}
+
+    reason = None
+    was_force = bool(st.get("force_rotate"))
+    if was_force:
+        reason = "manual"
+        st["force_rotate"] = False
+    else:
+        reason = sessions.due(st, status, stale, now)
+    if not reason:
+        if was_force:
+            store_save(True)
+        return {"ok": True, "reason": None}
+    cool = kaggle_cool()
+    if cool:
+        return {"ok": True, "reason": reason, "cooldown": cool}
+    hand = sessions.begin(st, reason, now)
+    store_save(True)
+    log(f"session: handover {hand['from'].upper()} → {hand['to'].upper()} "
+        f"({reason}, A age {int((now - int(arow.get('started') or now)) / 60)}m)")
+    expired = (int(arow.get("stop_at") or 0)
+               and now > int(arow["stop_at"]) + 120)
+    zombie = (reason == "zombie" and seen and now - seen > 1200)
+    gone = sessions.is_dead(status) or expired or zombie
+    if not gone:
+        # Armed, not pushed. The next ticks wait for the confirmation that the
+        # active slot is gone; until then the standby stays cold on purpose.
+        log(f"session: handover armed — waiting for "
+            f"{str(hand.get('from')).upper()} to stop before pushing "
+            f"{str(hand.get('to')).upper()}")
+        return {"ok": True, "reason": reason, "armed": hand.get("to"),
+                "waiting_for": hand.get("from"), "status": status}
+    hand["phase"] = "starting"
+    hand["started"] = now
+    _session_push(st, now)
+    return {"ok": True, "reason": reason, "pushed": hand.get("to")}
+
+
+_SESSION_TICK_LOCK = threading.Lock()
+
+
+def session_tick_guarded() -> dict:
+    """One tick at a time. A manual rotate and the loop can collide."""
+    if not _SESSION_TICK_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": "busy"}
+    try:
+        return session_tick()
+    finally:
+        _SESSION_TICK_LOCK.release()
+
+
+def session_loop() -> None:
+    """A/B supervisor: one tick a minute, only on the lease holder."""
+    time.sleep(90)
+    while True:
+        try:
+            if is_leader():
+                session_tick_guarded()
+        except Exception as e:
+            log(f"session loop: {e}", "WARN")
+        time.sleep(60)
+
+
 def watchdog_loop():
     """Last line of defence: if the node goes quiet, start a new one.
 
@@ -8945,6 +9429,7 @@ def watchdog_loop():
             # the notebook that is still carrying work.
             if (KAGGLE_KEY and not kaggle_cool() and not any_lane
                     and settings().get("node_watchdog", True)
+                    and not session_ab().get("effective")
                     and settle > 900):
                 ref = kaggle_ref()
                 _c, d = kaggle_status_ref(ref, ttl=30)
@@ -9045,6 +9530,7 @@ def main():
     threading.Thread(target=pinger_loop, daemon=True).start()
     threading.Thread(target=edge_snapshot_loop, daemon=True).start()
     threading.Thread(target=watchdog_loop, daemon=True).start()
+    threading.Thread(target=session_loop, daemon=True).start()
     threading.Thread(target=leader_loop, daemon=True).start()
     log("leadership: this origin is %s, lease held by %s" % (
         LEADER_ID, _LEASE.get("owner") or "nobody yet"))
