@@ -2007,8 +2007,43 @@ def session_ab_save() -> None:
     store_save(True)
 
 
+_SESSION_ENRICH = {"at": 0.0, "uptime": 0}
+
+
 def session_ab_summary() -> dict:
-    return sessions.summary(session_ab())
+    """The A/B ledger, with Session A's real state filled in when known.
+
+    Until a standby is configured the supervisor never polls Kaggle, so the
+    active slot would sit at UNKNOWN on the dashboard while the notebook is
+    plainly running. Ask Kaggle once a minute (its own cache bounds this) and
+    take the runtime age from the node's uptime, which is the only honest
+    measurement of how long this machine has been up.
+    """
+    st = session_ab()
+    row = (st.get("slots") or {}).get("a") or {}
+    ref = str(row.get("ref") or "")
+    if ref and str(row.get("status") or "UNKNOWN").upper() == "UNKNOWN":
+        try:
+            _code, data = kaggle_status_ref(ref, ttl=60)
+            if isinstance(data, dict) and data.get("status"):
+                sessions.mark_status(st, "a", data.get("status"), "",
+                                     data.get("versionNumber") or 0)
+        except Exception:
+            pass
+    now = time.time()
+    if ref and not row.get("started") and now - _SESSION_ENRICH["at"] > 30:
+        try:
+            code, health = node_forward("/health", timeout=6)
+            if code == 200 and isinstance(health, dict) and health.get("uptime_s"):
+                _SESSION_ENRICH["at"] = now
+                _SESSION_ENRICH["uptime"] = int(health["uptime_s"])
+        except Exception:
+            pass
+    if ref and not row.get("started") and _SESSION_ENRICH["uptime"]:
+        started = int(now) - int(_SESSION_ENRICH["uptime"])
+        row["started"] = started
+        row["stop_at"] = started + int(st.get("session_max_s") or 43200)
+    return sessions.summary(st)
 
 
 def session_ab_slot(ref: str) -> str:
