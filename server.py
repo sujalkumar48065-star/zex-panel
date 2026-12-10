@@ -2025,9 +2025,12 @@ def session_ab_summary() -> dict:
     if ref and str(row.get("status") or "UNKNOWN").upper() == "UNKNOWN":
         try:
             _code, data = kaggle_status_ref(ref, ttl=60)
-            if isinstance(data, dict) and data.get("status"):
-                sessions.mark_status(st, "a", data.get("status"), "",
-                                     data.get("versionNumber") or 0)
+            # The primary slot's helper answers with a bare status string;
+            # another ref answers with the payload dict. Accept both.
+            status = data.get("status") if isinstance(data, dict) else data
+            version = data.get("versionNumber") if isinstance(data, dict) else 0
+            if status and str(status).upper() not in ("?", "UNKNOWN"):
+                sessions.mark_status(st, "a", str(status), "", version or 0)
         except Exception:
             pass
     now = time.time()
