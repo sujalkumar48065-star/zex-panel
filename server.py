@@ -8703,6 +8703,14 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "start" and str(body.get("slot") or "") == st.get("active"):
                     return self._json(409, {"error": "that session is already active",
                                             "active": st.get("active")})
+                if not st.get("configured"):
+                    # A handover needs somewhere to go. Queueing one against an
+                    # unset standby used to answer 200 and then do nothing,
+                    # which reads as a silent failure to the person clicking.
+                    return self._json(409, {
+                        "error": "no standby notebook configured",
+                        "hint": "set the standby ref (owner/slug) in A/B settings first",
+                        "active": st.get("active")})
                 st["force_rotate"] = True
                 hand = st.get("handover") or {}
                 if hand and hand.get("phase") in ("degraded", "retrying"):
@@ -9188,6 +9196,11 @@ def session_tick() -> dict:
         return {"ok": True, "skipped": "not leader"}
     st = session_ab()
     if not st.get("effective"):
+        # Drop a request that cannot be honoured, so enabling the standby
+        # later does not trigger a handover nobody asked for at that moment.
+        if st.get("force_rotate"):
+            st["force_rotate"] = False
+            store_save(True)
         return {"ok": True, "enabled": False,
                 "reason": "standby notebook not configured"}
     now = int(time.time())
