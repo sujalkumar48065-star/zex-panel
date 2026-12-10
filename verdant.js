@@ -105,12 +105,34 @@ function toast(msg, type) {
   S.toastTimer = setTimeout(() => t.classList.remove('show'), 4200);
 }
 
+function nodeFlat(n) {
+  if (!n || typeof n !== 'object') return null;
+  const load = Array.isArray(n.load)
+    ? { 1: n.load[0], 5: n.load[1], 15: n.load[2] }
+    : (n.load || {});
+  const mem = n.mem || {};
+  const disk = n.disk || {};
+  return {
+    ok: !!n.ok,
+    host: n.host || '',
+    cores: n.cores,
+    load1: load['1'], load5: load['5'], load15: load['15'],
+    mem_total: n.mem_total != null ? n.mem_total : mem.total,
+    mem_available: n.mem_available != null ? n.mem_available : mem.available,
+    disk_total: n.disk_total != null ? n.disk_total : disk.total,
+    disk_free: n.disk_free != null ? n.disk_free : disk.free,
+    uptime_s: n.uptime_s || n.uptime || 0,
+    project_count: n.project_count != null ? n.project_count
+      : Object.keys(n.projects || {}).length,
+  };
+}
+
 function setStorageFacts(node) {
   const pct = $('quota-pct'), text = $('quota-text'), bar = $('quota-bar');
   const usedEl = $('node-storage'), usedBar = $('node-storage-bar');
-  const disk = (node && node.disk) || {};
-  const total = Number(disk.total) || 0;
-  const free = Number(disk.free) || 0;
+  const f = nodeFlat(node);
+  const total = (f && Number(f.disk_total)) || 0;
+  const free = (f && Number(f.disk_free)) || 0;
   if (!total) {
     if (pct) pct.textContent = 'N/A';
     if (text) text.textContent = 'node disk not reported';
@@ -122,7 +144,7 @@ function setStorageFacts(node) {
   const used = Math.max(0, total - free);
   const p = Math.min(100, used / total * 100);
   if (pct) pct.textContent = p.toFixed(0) + '%';
-  if (text) text.textContent = fmtBytes(used) + ' used of ' + fmtBytes(total);
+  if (text) text.textContent = fmtBytes(used) + ' used of ' + fmtBytes(total) + ' · node';
   if (bar) bar.style.width = p + '%';
   if (usedEl) usedEl.textContent = fmtBytes(used) + ' / ' + fmtBytes(total);
   if (usedBar) usedBar.style.width = p + '%';
@@ -971,7 +993,7 @@ async function refreshMetrics() {
   ]);
   S.sys = sys;
   renderMetricCards(sys, met);
-  renderMetricAllocation(sys);
+  renderMetricAllocation(sys, met);
   renderMetricHealth(sys, node);
   renderNodeFacts(node);
   renderProjectMetrics();
@@ -982,9 +1004,19 @@ function renderMetricCards(sys, met) {
   const sample = (met && met.now) || {};
   const mem = sys.memory || {};
   const disk = sys.disk || {};
-  renderMetricCard('m-cpu', sys.cpu_pct, '%', (sys.cpu && sys.cpu.count ? sys.cpu.count + ' vCPU · ' : '') + 'panel host · LIVE', sys.cpu_pct);
-  renderMetricCard('m-mem', mem.total ? mem.used / 1e9 : null, 'GB', mem.total ? num(mem.total / 1e9) + ' GB total · ' + num(mem.pct) + '% used' : 'N/A', mem.pct);
-  renderMetricCard('m-disk', disk.total ? disk.used / 1e9 : null, 'GB', disk.total ? num(disk.total / 1e9) + ' GB total · ' + num(disk.pct) + '% used' : 'N/A', disk.pct);
+  const cores = sys.panel && sys.panel.cpus;
+  const cpuPct = sample.cpu_pct != null ? sample.cpu_pct : sys.cpu_pct;
+  const memPct = sample.mem_pct != null ? sample.mem_pct : mem.pct;
+  const diskPct = sample.disk_pct != null ? sample.disk_pct : disk.pct;
+  const memUsed = sample.mem_used != null ? sample.mem_used : mem.used;
+  const memLimit = sample.mem_limit != null ? sample.mem_limit : mem.total;
+  const diskUsed = sample.disk_used != null ? sample.disk_used : disk.used;
+  const diskTotal = sample.disk_total != null ? sample.disk_total : disk.total;
+  renderMetricCard('m-cpu', cpuPct, '%', (cores ? cores + ' vCPU · ' : '') + 'panel host · measured', cpuPct);
+  renderMetricCard('m-mem', memUsed ? memUsed / 1e9 : null, 'GB',
+    memLimit ? num(memLimit / 1e9) + ' GB total · ' + num(memPct) + '% used' : 'N/A', memPct);
+  renderMetricCard('m-disk', diskUsed ? diskUsed / 1e9 : null, 'GB',
+    diskTotal ? num(diskTotal / 1e9) + ' GB total · ' + num(diskPct) + '% used' : 'N/A', diskPct);
   renderMetricCard('m-net', sys.net_kbps, 'KB/s', sys.net_kbps == null ? 'network counters unavailable' : 'inbound + outbound · live', sys.net_kbps == null ? 0 : Math.min(100, sys.net_kbps / 1024 * 100));
 
   const chart = $('metric-line');
@@ -1004,14 +1036,17 @@ function renderMetricCards(sys, met) {
   }
 }
 
-function renderMetricAllocation(sys) {
+function renderMetricAllocation(sys, met) {
   const card = $('metric-allocation');
   if (!card) return;
+  const sample = (met && met.now) || {};
   const rows = card.querySelectorAll('.metric');
   const mem = sys.memory || {};
   const disk = sys.disk || {};
+  const cpuPct = sample.cpu_pct != null ? sample.cpu_pct : sys.cpu_pct;
+  const cores = sys.panel && sys.panel.cpus;
   const vals = [
-    ['CPU · ' + (sys.cpu_pct == null ? 'N/A' : num(sys.cpu_pct) + '%'), sys.cpu_pct, sys.cpu && sys.cpu.count ? num(sys.cpu.count) + ' cores' : 'cores N/A'],
+    ['CPU · ' + (cpuPct == null ? 'N/A' : num(cpuPct) + '%'), cpuPct, cores ? num(cores) + ' cores' : 'cores N/A'],
     ['RAM · ' + (mem.total ? num(mem.used / 1e9) + ' / ' + num(mem.total / 1e9) + ' GB' : 'N/A'), mem.pct, mem.total ? num(mem.pct) + '%' : 'N/A'],
     ['Disk · ' + (disk.total ? num(disk.used / 1e9) + ' / ' + num(disk.total / 1e9) + ' GB' : 'N/A'), disk.pct, disk.total ? num(disk.pct) + '%' : 'N/A'],
     ['Network throughput', sys.net_kbps == null ? null : Math.min(100, sys.net_kbps / 1024 * 100), sys.net_kbps == null ? 'N/A' : num(sys.net_kbps) + ' KB/s'],
@@ -1064,21 +1099,19 @@ function renderNodeFacts(node) {
     host.innerHTML = '<div class="empty">Node host facts are unavailable because the agent did not answer. The panel does not guess them.</div>';
     return;
   }
+  const f = nodeFlat(node);
   if (badge) setTag(badge, 'LIVE', 'green');
-  if (sub) sub.textContent = 'Kaggle notebook machine · live';
-  const mem = node.mem || {};
-  const disk = node.disk || {};
-  const load = node.load || {};
+  if (sub) sub.textContent = 'Kaggle notebook machine · live · measured by the node agent';
   host.innerHTML =
     '<div class="kv">' +
-    '<span>Host</span><b>' + esc(node.host || '—') + '</b>' +
-    '<span>Cores</span><b>' + esc(node.cores || '—') + '</b>' +
-    '<span>Load 1 / 5 / 15</span><b>' + esc([load['1'], load['5'], load['15']].map((x) => x == null ? '—' : num(x, 2)).join(' / ')) + '</b>' +
-    '<span>Memory total</span><b>' + (mem.total ? fmtBytes(mem.total) : 'N/A') + '</b>' +
-    '<span>Memory available</span><b>' + (mem.available ? fmtBytes(mem.available) : 'N/A') + '</b>' +
-    '<span>Disk total / free</span><b>' + (disk.total ? fmtBytes(disk.total) + ' / ' + fmtBytes(disk.free) : 'N/A') + '</b>' +
-    '<span>Agent uptime</span><b>' + (node.uptime_s ? fmtDur(node.uptime_s) : '—') + '</b>' +
-    '<span>Projects</span><b>' + esc(node.project_count == null ? '—' : node.project_count) + '</b>' +
+    '<span>Host</span><b>' + esc(f.host || '—') + '</b>' +
+    '<span>Cores</span><b>' + esc(f.cores || '—') + '</b>' +
+    '<span>Load 1 / 5 / 15</span><b>' + esc([f.load1, f.load5, f.load15].map((x) => x == null ? '—' : num(x, 2)).join(' / ')) + '</b>' +
+    '<span>Memory total</span><b>' + (f.mem_total ? fmtBytes(f.mem_total) : 'N/A') + '</b>' +
+    '<span>Memory available</span><b>' + (f.mem_available ? fmtBytes(f.mem_available) : 'N/A') + '</b>' +
+    '<span>Disk total / free</span><b>' + (f.disk_total ? fmtBytes(f.disk_total) + ' / ' + fmtBytes(f.disk_free) : 'N/A') + '</b>' +
+    '<span>Agent uptime</span><b>' + (f.uptime_s ? fmtDur(f.uptime_s) : '—') + '</b>' +
+    '<span>Projects</span><b>' + esc(f.project_count == null ? '—' : f.project_count) + '</b>' +
     '</div>';
 }
 
