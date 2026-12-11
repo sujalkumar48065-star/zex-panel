@@ -1051,10 +1051,11 @@ function renderMetricCard(cardId, value, unit, note, pct) {
 }
 
 async function refreshMetrics() {
-  const [sys, met, node] = await Promise.all([
+  const [sys, met, node, uptime] = await Promise.all([
     api('/api/v1/system'),
-    api('/api/v1/metrics?probes=0').catch(() => null),
+    api('/api/v1/metrics').catch(() => null),
     api('/api/v1/node/health').catch(() => null),
+    api('/api/v1/uptime').catch(() => null),
   ]);
   S.sys = sys;
   renderMetricCards(sys, met);
@@ -1062,7 +1063,47 @@ async function refreshMetrics() {
   renderMetricHealth(sys, node);
   renderNodeFacts(node);
   renderProjectMetrics();
+  renderUptime(uptime);
+  renderProbes(met);
   if (S.page === 'dashboard') renderDashboard();
+}
+
+function renderUptime(u) {
+  const host = $('uptime-list'), badge = $('uptime-badge');
+  if (!host) return;
+  const targets = (u && u.targets) || [];
+  if (!targets.length) {
+    host.innerHTML = '<div class="empty">No uptime targets recorded yet.</div>';
+    if (badge) setTag(badge, 'N/A', 'gray');
+    return;
+  }
+  const up = targets.filter((t) => t.ok).length;
+  if (badge) setTag(badge, up + '/' + targets.length + ' up', up === targets.length ? 'green' : 'amber');
+  host.innerHTML = targets.map((t) => {
+    const hist = (t.history || []).slice(-36);
+    const bars = hist.map((h) => '<i style="display:inline-block;width:4px;margin-right:2px;height:' +
+      Math.max(5, Math.min(24, Math.round((h.ms || 0) / 40) + 5)) + 'px;border-radius:1px;background:' +
+      (h.ok ? '#2b8f54' : '#d9534f') + ';opacity:.85"></i>').join('');
+    return '<div class="metricline" style="align-items:center"><span style="text-transform:capitalize">' + esc(t.name) + '</span>' +
+      '<span style="display:flex;align-items:flex-end;gap:0;height:24px;flex:1;justify-content:center;overflow:hidden">' + (bars || '<span class="hint">no samples</span>') + '</span>' +
+      '<b>' + esc(t.uptime_pct != null ? t.uptime_pct + '%' : '—') + (t.ms != null ? ' · ' + esc(t.ms) + ' ms' : '') + '</b></div>';
+  }).join('');
+}
+
+function renderProbes(met) {
+  const host = $('probe-list'), badge = $('probe-badge');
+  if (!host) return;
+  const probes = (met && met.probes) || [];
+  if (!probes.length) {
+    host.innerHTML = '<div class="empty">No probes in this sample.</div>';
+    if (badge) setTag(badge, 'N/A', 'gray');
+    return;
+  }
+  const ok = probes.filter((p) => p.ok).length;
+  if (badge) setTag(badge, ok + '/' + probes.length + ' ok', ok === probes.length ? 'green' : 'amber');
+  host.innerHTML = probes.map((p) => '<div class="metricline"><span>' + esc(p.name || p.url || 'probe') + '</span>' +
+    '<b><span class="tag ' + (p.ok ? 'green' : 'red') + '">' + (p.ok ? 'up' : 'down') + '</span> ' +
+    esc(p.ms != null ? p.ms + ' ms' : '—') + (p.code ? ' · ' + esc(p.code) : '') + '</b></div>').join('');
 }
 
 function renderMetricCards(sys, met) {

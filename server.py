@@ -2355,9 +2355,16 @@ def project_list() -> list:
                         store_save()
             rows = [dict(r, stale=True) for r in (cache.get("rows") or [])]
         for p in rows:
-            p["type"] = p["runtime"].capitalize()
+            runtime = str(p.get("runtime") or "worker")
+            p["runtime"] = runtime
+            p["type"] = runtime.capitalize()
             p["managed"] = True
             p.setdefault("stale", False)
+            # Cached rows come from the node's durable store, which keeps the
+            # configuration but not the last process verdict. Saying STOPPED
+            # is honest for a record whose process the panel cannot see.
+            p.setdefault("status", "EMPTY" if runtime == "static" else "STOPPED")
+            p.setdefault("entry", p.get("entry") or "main.py")
             base.append(p)
     st_code, st = kaggle_status()
     node_live = False

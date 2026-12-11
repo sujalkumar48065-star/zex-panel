@@ -179,6 +179,10 @@
   <div class="card pad"><h3 style="font-size:12px;margin:0 0 8px">CPU trend · panel host</h3><svg viewBox="0 0 600 120" preserveAspectRatio="none" style="width:100%;height:120px;background:#f7fbf8;border:1px solid var(--line);border-radius:10px"><polyline id="metric-line" fill="none" stroke="#2b8f54" stroke-width="2" points=""></polyline></svg><p class="hint" style="margin:8px 0 0">monitor.series() samples · values are measured, not estimated</p></div>
  </div>
  <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Project processes</h3><p>PID and port are live. CPU and network are not sampled per project.</p></div></div><div class="tablebox"><table><thead><tr><th>Project</th><th>PID</th><th>Port</th><th>CPU</th><th>Network</th></tr></thead><tbody id="project-metrics"></tbody></table></div></div>
+ <div class="grid cols" style="margin-top:15px">
+  <div class="card pad"><div class="cardhead"><div><h3>Uptime probes</h3><p>Panel · node · lane, sampled every 120 s</p></div><span class="tag gray" id="uptime-badge">—</span></div><div id="uptime-list"><div class="empty">Reading uptime history…</div></div></div>
+  <div class="card pad"><div class="cardhead"><div><h3>API health probes</h3><p>Outbound checks from this panel host</p></div><span class="tag gray" id="probe-badge">—</span></div><div id="probe-list"><div class="empty">Reading probes…</div></div></div>
+ </div>
 </section>
 
 <section class="page" id="page-automation">
