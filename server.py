@@ -2278,8 +2278,8 @@ def about() -> dict:
             "disk_pct": (sysd.get("disk") or {}).get("pct"),
             "load1": (sysd.get("load") or {}).get("1"),
             "projects": len(project_list()),
-            "managed": len(PROJECTS.list()) if PROJECTS else 0,
-            "keys": len(key_list()) + (len(PROJECTS.all_keys()) if PROJECTS else 0),
+            "managed": len(managed_rows()),
+            "keys": len(key_list()),
         },
         "node": {
             "url": NODE.get("url") or "", "host": NODE.get("host") or "",
@@ -2319,6 +2319,22 @@ def default_projects() -> list:
 
 
 _PROJECT_CACHE_SAVE = {"at": 0.0}
+
+
+def managed_rows() -> list:
+    """The node's project rows, or an empty list when no lane answers.
+
+    Every read path must survive a dead tunnel. `RemoteProjects.list()` raises
+    `ValueError("no routable lane")` while the node is away, and an unguarded
+    call inside `/api/v1/state` turned the whole dashboard into a 502.
+    """
+    if not PROJECTS:
+        return []
+    try:
+        return PROJECTS.list() or []
+    except Exception as e:
+        log(f"managed list failed: {e}", "WARN")
+        return []
 
 
 def project_list() -> list:
@@ -2649,8 +2665,8 @@ def stats() -> dict:
         "node_user": NODE.get("user"),
         "node_pass": NODE.get("pass"),
         "projects": len(project_list()),
-        "managed": len(PROJECTS.list()) if PROJECTS else 0,
-        "running": len([p for p in (PROJECTS.list() if PROJECTS else []) if p.get("status") == "RUNNING"]),
+        "managed": len(managed_rows()),
+        "running": len([p for p in managed_rows() if p.get("status") == "RUNNING"]),
         "deployments": len(deps),
         "keys": len(key_list()),
         "endpoints": len(ENDPOINTS_SPEC),
