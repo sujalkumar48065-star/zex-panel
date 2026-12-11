@@ -87,6 +87,7 @@ const sys = {
 };
 const routes = [
   [/\/api\/v1\/state/, state],
+  [/\/api\/v1\/runtime\/sessions\/verify/, { ok: false, verdict: 'node-offline', detail: 'node not connected', ms: 1, summary: ab }],
   [/\/api\/v1\/runtime\/sessions/, ab],
   [/\/api\/v1\/system/, sys],
   [/\/api\/v1\/lanes/, { lanes: [], hosts: [], at: 0, node: 0, channels: {}, live: [] }],
@@ -94,7 +95,6 @@ const routes = [
   [/\/api\/v1\/logs(\?|$)/, { logs: [{ t: 1, level: 'INFO', msg: 'panel line' }], held: 1 }],
   [/\/api\/v1\/bots\/kaggle-node\/logs/, { logs: [{ t: 1, level: 'INFO', msg: 'node line' }], source: 'panel', online: false }],
   [/\/api\/v1\/bots/, { bots: [{ id: 'kaggle-node', name: 'Node', runtime: 'external', status: 'STALE', reachable: false, last_seen: 0 }] }],
-  [/\/api\/v1\/runtime\/sessions\/verify/, { ok: false, verdict: 'node-offline', detail: 'node not connected', ms: 1, summary: ab }],
   [/\/api\/v1\/settings/, { settings: { ntfy_topic: '', announcement: '', kaggle_ref: 'o/a', kaggle_ref_b: 'o/b' } }],
   [/\/api\/v1\/2fa/, { enabled: false }],
   [/\/api\/v1\/auth\/devices/, { devices: [] }],

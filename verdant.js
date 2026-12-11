@@ -519,7 +519,6 @@ function renderProjects() {
         '<td>' + esc(p.entry || p.start_cmd || '—') + '</td>' +
         '<td>Session ' + esc(active) + '<div class="hint">active slot</div></td>' +
         '<td>' + (p.stale ? '<span class="tag amber" title="The node is not answering; this is the last known record.">cached</span> ' : '') + '<span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
-        '<td>' + esc(updated) + '</td>' +
         '<td>' + esc(updated) + '</td><td>' + actions + '</td></tr>';
     }).join('');
   }
