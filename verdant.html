@@ -126,6 +126,7 @@
     <div class="field" style="margin-top:12px"><label>Retry limit</label><input id="ab-retry-limit" type="number" min="1" max="10"></div>
     <button class="btn soft" style="margin-top:13px;width:100%" onclick="saveAB()">Save A/B settings</button>
     <p class="hint" style="margin:11px 0 0">A handover is armed, not immediate: the standby is pushed only after the active slot is confirmed gone, because saving a notebook cancels the account's current run.</p></div>
+   <div class="card" id="session-matrix-card"><div class="cardhead"><div><h3>Session matrix</h3><p>Kaggle state and node reachability side by side</p></div><span class="tag gray" id="matrix-badge">—</span></div><div class="tablebox"><table><thead><tr><th>Metric</th><th>Session A</th><th>Session B</th></tr></thead><tbody id="session-matrix"><tr><td colspan="3" class="hint">Reading the session ledger…</td></tr></tbody></table></div></div>
    <div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Before switching sessions</h3><div class="event"><i class="eventdot"></i><div><b>Backup runtime responds</b><small>Confirm the target session is reachable.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Files and dependencies ready</b><small>Verify the current project version is available.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Bot health check passes</b><small>Confirm the new process is responding.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Retire old runtime</b><small>Only after the new runtime is confirmed healthy.</small></div></div></div>
   </div>
  </div>
@@ -208,7 +209,25 @@
 </section>
 
 <section class="page" id="page-api">
- <div class="head"><div><div class="kicker">Integrations / credentials</div><h1>API connections</h1><p>Configure provider endpoints and secure backend access separately from projects.</p></div><div class="actions"><button class="btn" onclick="testApi()">Test connection</button><button class="btn primary" onclick="saveApi()">Save configuration</button></div></div>
+ <div class="head"><div><div class="kicker">Integrations / credentials</div><h1>API connections</h1><p>Configure provider endpoints and secure backend access separately from projects.</p></div><div class="actions"><button class="btn" onclick="testApi()">Test connection</button><button class="btn primary" onclick="refreshApi()">↻ Refresh API</button></div></div>
+ <div class="grid cols" style="margin-bottom:15px">
+  <div class="card pad" id="master-key-card">
+   <div class="cardhead" style="margin-bottom:12px"><div><h3>Master API key</h3><p>One key controls this panel only — projects, sessions, automation and logs. Provider credentials stay on the server.</p></div><span class="tag gray" id="master-key-count">—</span></div>
+   <div class="formgrid">
+    <div class="field"><label>Key label</label><input id="mk-label" placeholder="laptop · ci · bot" autocomplete="off"></div>
+    <div class="field"><label>Scope</label><select id="mk-scope"><option value="website">Website control (recommended)</option><option value="master">Full admin</option></select></div>
+   </div>
+   <div class="actions" style="margin-top:12px"><button class="btn primary" onclick="mintMasterKey()">＋ Mint key</button><span class="hint">Shown once. Store it like a password.</span></div>
+   <div id="mk-output"></div>
+   <div class="tablebox" style="margin-top:14px;border:1px solid var(--line);border-radius:12px"><table><thead><tr><th>Label</th><th>Scope</th><th>Created</th><th>Last used</th><th>Uses</th><th></th></tr></thead><tbody id="key-rows"><tr><td colspan="6" class="hint">Reading keys…</td></tr></tbody></table></div>
+  </div>
+  <div class="card pad">
+   <h3 style="font-size:12px;margin:0 0 12px">Quick start · control this site</h3>
+   <p class="hint" style="margin:0 0 10px">A <b>website</b> key can create projects, read sessions and save automation. Admin-only endpoints (keys, settings, 2FA, shell) stay closed to it.</p>
+   <div class="code" id="key-curls"></div>
+   <div class="notice" style="margin-top:12px">Keys are hashed on the server; the panel only ever shows the prefix. Revoking takes effect on the next request.</div>
+  </div>
+ </div>
  <div class="grid cols">
   <div class="stack">
    <div class="card pad"><h3 style="font-size:12px;margin:0 0 14px">Provider configuration</h3><div class="formgrid">
@@ -233,6 +252,10 @@ POST   /api/projects/:id/files
 GET    /api/logs</div></div>
    <div class="card pad" id="api-checklist"><h3 style="font-size:12px;margin:0 0 12px">Connection checklist</h3><div class="metricline"><span>HTTPS endpoint</span><span class="tag amber">Required</span></div><div class="metricline"><span>Backend authentication</span><span class="tag amber">Required</span></div><div class="metricline"><span>Provider token storage</span><span class="tag amber">Server-side</span></div><div class="metricline"><span>Audit log</span><span class="tag gray">Recommended</span></div><div class="metricline"><span>Live telemetry agent</span><span class="tag gray">Not connected</span></div></div>
   </div>
+ </div>
+ <div class="card" style="margin-top:15px">
+  <div class="cardhead"><div><h3>API endpoints</h3><p id="api-endpoint-count">Reading the live route table…</p></div><input id="api-ep-filter" placeholder="Filter endpoints…" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:11px;max-width:200px"></div>
+  <div class="tablebox" style="max-height:420px;overflow:auto"><table><thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>What</th></tr></thead><tbody id="api-ep-rows"><tr><td colspan="4" class="hint">Reading endpoints…</td></tr></tbody></table></div>
  </div>
 </section>
 

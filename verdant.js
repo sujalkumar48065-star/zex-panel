@@ -11,6 +11,8 @@ const S = {
   ab: null,
   lanes: null,
   projects: [],
+  keys: [],
+  endpoints: [],
   filesPath: '',
   logs: [],
   logFilter: 'all',
@@ -340,7 +342,9 @@ function renderDashboard() {
     if (b) b.innerHTML = 'Session ' + name.toUpperCase() + ' <span class="tag ' + tagClass(role) + '">' + esc(role) + '</span>';
     if (small) {
       small.textContent = row.ref
-        ? row.ref + ' · ' + status + ' · ' + (row.last_seen ? 'check ' + ago(row.last_seen) : 'no check-in yet')
+        ? row.ref + ' · ' + status +
+          (row.live === false ? ' (node silent)' : '') +
+          ' · ' + (row.last_seen ? 'check ' + ago(row.last_seen) : 'no check-in yet')
         : 'not configured';
     }
     const max = (ab && ab.settings && ab.settings.session_max_s) || 43200;
@@ -447,7 +451,7 @@ function renderProjects() {
       return '<tr><td><b>' + esc(p.name || p.id) + '</b><br><span class="hint">' + esc(p.type || p.runtime || '') + '</span></td>' +
         '<td>' + esc(p.entry || p.start_cmd || '—') + '</td>' +
         '<td>' + esc(p.region || '—') + '</td>' +
-        '<td><span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
+        '<td>' + (p.stale ? '<span class="tag amber" title="The node is not answering; this is the last known record.">cached</span> ' : '') + '<span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
         '<td>' + esc(updated) + '</td><td>' + actions + '</td></tr>';
     }).join('');
   }
@@ -478,7 +482,12 @@ async function createProject(e) {
     await refreshCore();
     go('projects');
   } catch (err) {
-    toast('Create failed: ' + err.message, 'error');
+    const msg = String(err.message || '');
+    if (/routable lane|no lane answered|node offline|not connected/i.test(msg)) {
+      toast('Runtime offline — no notebook session is answering, so nothing was created. Open Sessions and wait for Session A to check in, then retry.', 'error');
+    } else {
+      toast('Create failed: ' + msg, 'error');
+    }
   }
 }
 
@@ -784,8 +793,12 @@ function newFolder() {
 /* ---------------------------------------------------------------- sessions */
 
 async function refreshSessions() {
-  const ab = await api('/api/v1/runtime/sessions');
+  const [ab, sys] = await Promise.all([
+    api('/api/v1/runtime/sessions'),
+    api('/api/v1/system').catch(() => null),
+  ]);
   S.ab = ab;
+  S.sys = sys || S.sys;
   renderSessions();
   if (S.state) renderDashboard();
   return ab;
@@ -802,9 +815,17 @@ function renderSessions() {
     const status = row.status || 'UNKNOWN';
     const role = String(row.role || 'standby').toUpperCase();
     if (h) h.textContent = 'Session ' + name.toUpperCase() + (role === 'ACTIVE' ? ' · active' : role === 'STANDBY' ? ' · standby' : '');
-    setTag($(name + '-status'), role + ' · ' + status, tagClass(status));
+    const reporting = row.live !== false;
+    const label = (String(status).toUpperCase() === 'RUNNING' && !reporting)
+      ? 'STALE · RUNNING · node silent'
+      : role + ' · ' + status;
+    setTag($(name + '-status'), label, reporting ? tagClass(status) : 'amber');
     const hint = card.querySelector('p.hint');
-    if (hint) hint.textContent = row.ref ? 'Kaggle Notebook · ' + row.ref + (row.failure ? ' · ' + row.failure : '') : 'Not configured';
+    if (hint) hint.textContent = row.ref
+      ? 'Kaggle Notebook · ' + row.ref +
+        (row.failure ? ' · ' + row.failure : '') +
+        (!reporting && row.last_seen ? ' · node last answered ' + ago(row.last_seen) : '')
+      : 'Not configured';
     const age = $(name + '-age'), heart = $(name + '-heartbeat'), state = $(name + '-state'), last = $(name + '-lastcheck');
     if (age) age.textContent = row.started ? fmtDur(row.age_s) : '—';
     if (heart) heart.textContent = row.last_seen ? ago(row.last_seen) : 'none';
@@ -812,7 +833,51 @@ function renderSessions() {
     if (last) last.textContent = row.last_seen ? ago(row.last_seen) : 'never';
   });
 
+  renderSessionMatrix(ab);
   renderABSettings(ab);
+}
+
+function renderSessionMatrix(ab) {
+  const body = $('session-matrix');
+  if (!body) return;
+  const sys = S.sys || {};
+  const node = sys.node || {};
+  const slots = ab.slots || {};
+  const cell = (name, kind) => {
+    const row = slots[name] || {};
+    if (!row.ref) return '<span class="hint">not configured</span>';
+    if (kind === 'status') {
+      const stale = String(row.status || '').toUpperCase() === 'RUNNING' && row.live === false;
+      return '<span class="tag ' + (stale ? 'amber' : tagClass(row.status)) + '">' + esc(stale ? 'STALE' : (row.status || 'UNKNOWN')) + '</span>';
+    }
+    if (kind === 'node') {
+      return row.live
+        ? '<span class="tag green">answering</span>'
+        : '<span class="tag amber">silent' + (row.last_seen ? ' · ' + esc(ago(row.last_seen)) : '') + '</span>';
+    }
+    if (kind === 'ref') return '<code>' + esc(row.ref) + '</code>';
+    if (kind === 'version') return esc(row.version || '—');
+    if (kind === 'age') return row.started ? esc(fmtDur(row.age_s)) : '—';
+    if (kind === 'remaining') return row.started ? esc(fmtDur(row.remaining_s)) : '—';
+    if (kind === 'heartbeat') return esc(row.last_seen ? ago(row.last_seen) : 'never');
+    return '—';
+  };
+  const rows = [
+    ['Kaggle state', 'status'],
+    ['Node reachability', 'node'],
+    ['Notebook ref', 'ref'],
+    ['Notebook version', 'version'],
+    ['Runtime age', 'age'],
+    ['Runtime remaining', 'remaining'],
+    ['Last heartbeat', 'heartbeat'],
+  ];
+  body.innerHTML = rows.map(([label, kind]) =>
+    '<tr><td>' + esc(label) + '</td><td>' + cell('a', kind) + '</td><td>' + cell('b', kind) + '</td></tr>'
+  ).join('') + '<tr><td>Node host</td><td colspan="2">' +
+    (node.online ? '<span class="tag green">' + esc(node.host || 'online') + '</span> · checked ' + esc(ago((Date.now() / 1000) - (node.age_s || 0))) : '<span class="tag amber">offline · ' + esc(node.age_s != null ? fmtDur(node.age_s) + ' ago' : 'never') + '</span>') +
+    '</td></tr>';
+  const badge = $('matrix-badge');
+  if (badge) setTag(badge, node.online ? 'node online' : 'node offline', node.online ? 'green' : 'amber');
 }
 
 async function openNotebook(name) {
@@ -898,7 +963,7 @@ async function refreshAutomation() {
   if (!S.state) { try { S.state = await api('/api/v1/state'); } catch (e) {} }
   const st = S.ab || {};
   const cfg = st.settings || {};
-  if ($('auto-handover')) $('auto-handover').checked = !!st.enabled;
+  if ($('auto-handover')) $('auto-handover').checked = st.requested !== false;
   if ($('auto-primary')) $('auto-primary').value = 'Session ' + String(st.active || 'a').toUpperCase();
   if ($('auto-backup')) $('auto-backup').value = 'Session ' + String(st.active === 'a' ? 'B' : 'A');
   if ($('auto-rotate')) $('auto-rotate').value = Math.round((cfg.rotate_after_s || 42600) / 60);
@@ -1206,19 +1271,29 @@ function exportLogs() {
 /* ---------------------------------------------------------------- api page */
 
 async function refreshApi() {
-  const [sys, lanes, settings, health] = await Promise.all([
+  const [sys, lanes, settings, health, keys, eps] = await Promise.all([
     api('/api/v1/system').catch(() => null),
     api('/api/v1/lanes').catch(() => null),
     api('/api/v1/settings').catch(() => null),
     api('/api/v1/health').catch(() => null),
+    api('/api/v1/keys').catch(() => null),
+    api('/api/v1/endpoints').catch(() => null),
   ]);
   S.sys = sys || S.sys;
   S.lanes = lanes;
+  S.keys = (keys && keys.keys) || [];
+  S.endpoints = (eps && eps.endpoints) || [];
   renderApi(sys, lanes, settings, health);
+  renderKeys();
+  renderEndpoints();
 }
 
 function renderApi(sys, lanes, settings, health) {
   const base = location.origin;
+  ['api-url', 'health-url', 'workspace-id'].forEach((id) => {
+    const el = $(id);
+    if (el) { el.readOnly = true; el.title = 'Derived from the live panel. Change the service environment, not the browser.'; }
+  });
   if ($('api-url')) $('api-url').value = base + '/api/v1';
   if ($('health-url')) $('health-url').value = '/api/v1/health';
   if ($('workspace-id')) $('workspace-id').value = (sys && sys.node && sys.node.host) || 'runway-state';
@@ -1249,7 +1324,123 @@ function renderApi(sys, lanes, settings, health) {
   const routes = $('api-routes');
   if (routes) {
     const code = routes.querySelector('.code');
-    if (code) code.textContent = 'GET    /api/v1/state\nGET    /api/v1/system\nGET    /api/v1/runtime/sessions\nPOST   /api/v1/runtime/sessions/action\nGET    /api/v1/projects\nPOST   /api/v1/projects/{id}/action\nGET    /api/v1/projects/{id}/files\nPOST   /api/v1/projects/{id}/files\nGET    /api/v1/metrics\nGET    /api/v1/logs/stream';
+    if (code) {
+      const rows = (S.endpoints || []).slice(0, 14);
+      code.textContent = rows.length
+        ? rows.map((e) => (e.method + '    ' + e.path).padEnd(52) + ' ' + e.auth).join('\n')
+        : 'GET    /api/v1/state\nGET    /api/v1/projects\nPOST   /api/v1/projects\nGET    /api/v1/runtime/sessions\nPOST   /api/v1/runtime/sessions/action\nGET    /api/v1/metrics';
+    }
+  }
+  const curls = $('key-curls');
+  if (curls) {
+    curls.textContent = [
+      'export RUNWAY_KEY=ws_your_key_here',
+      'BASE=' + location.origin + '/api/v1',
+      '',
+      '# create a project (stopped until you start it)',
+      'curl -s -H "Authorization: Bearer $RUNWAY_KEY" -H "Content-Type: application/json" \\',
+      '  -X POST $BASE/projects -d \'{"name":"my-bot","runtime":"worker","entry":"main.py"}\'',
+      '',
+      '# list projects · read sessions · save automation',
+      'curl -s -H "Authorization: Bearer $RUNWAY_KEY" $BASE/projects',
+      'curl -s -H "Authorization: Bearer $RUNWAY_KEY" $BASE/runtime/sessions',
+      'curl -s -H "Authorization: Bearer $RUNWAY_KEY" -H "Content-Type: application/json" \\',
+      '  -X POST $BASE/runtime/sessions/settings -d \'{"rotate_after_s":42600}\'',
+    ].join('\n');
+  }
+}
+
+function renderKeys() {
+  const rows = $('key-rows');
+  const count = $('master-key-count');
+  const keys = S.keys || [];
+  if (count) count.textContent = keys.length ? keys.length + ' key' + (keys.length === 1 ? '' : 's') : 'no keys';
+  if (!rows) return;
+  if (!keys.length) {
+    rows.innerHTML = '<tr><td colspan="6" class="hint">No keys yet. Mint one above and copy it before leaving this page.</td></tr>';
+    return;
+  }
+  rows.innerHTML = keys.map((k) => {
+    const scope = k.scope || 'master';
+    const tag = scope === 'website' ? 'green' : 'amber';
+    return '<tr><td><b>' + esc(k.label || 'master') + '</b><div class="hint" style="margin:2px 0 0">' + esc(k.masked || '') + '</div></td>' +
+      '<td><span class="tag ' + tag + '">' + esc(scope) + '</span></td>' +
+      '<td>' + esc(k.created ? new Date(k.created * 1000).toLocaleDateString() : '—') + '</td>' +
+      '<td>' + esc(k.last_used ? ago(k.last_used) : 'never') + '</td>' +
+      '<td>' + esc(k.uses || 0) + '</td>' +
+      '<td style="text-align:right"><button class="btn xs danger" onclick="revokeKey(\'' + esc(k.id) + '\')">Revoke</button></td></tr>';
+  }).join('');
+}
+
+function renderEndpoints() {
+  const body = $('api-ep-rows');
+  const label = $('api-endpoint-count');
+  const list = S.endpoints || [];
+  if (label) label.textContent = list.length + ' routes · this table is the live panel contract';
+  if (!body) return;
+  const filter = String(($('api-ep-filter') || {}).value || '').toLowerCase();
+  const rows = list.filter((e) => !filter || (e.method + ' ' + e.path + ' ' + e.auth + ' ' + e.what).toLowerCase().includes(filter));
+  body.innerHTML = rows.map((e) => {
+    const m = String(e.method || 'GET').toUpperCase();
+    const cls = m === 'POST' ? 'amber' : m === 'DELETE' ? 'red' : 'green';
+    return '<tr><td><span class="tag ' + cls + '">' + esc(m) + '</span></td><td><code>' + esc(e.path) + '</code></td><td><span class="tag gray">' + esc(e.auth) + '</span></td><td class="hint">' + esc(e.what) + '</td></tr>';
+  }).join('') || '<tr><td colspan="4" class="hint">No route matches that filter.</td></tr>';
+  const f = $('api-ep-filter');
+  if (f && !f.dataset.wired) {
+    f.dataset.wired = '1';
+    f.addEventListener('input', renderEndpoints);
+  }
+}
+
+async function mintMasterKey() {
+  const label = String(($('mk-label') || {}).value || '').trim();
+  const scope = String(($('mk-scope') || {}).value || 'website');
+  const out = $('mk-output');
+  if (!label) { toast('Give the key a label first.', 'warning'); return; }
+  try {
+    const r = await api('/api/v1/keys', { method: 'POST', body: JSON.stringify({ label, scope }) });
+    const raw = r.key || '';
+    if (out) {
+      out.innerHTML = '<div class="notice" style="margin-top:12px;border-color:#bfe3c9;background:#f1fbf4"><b>Copy this key now.</b> It is not stored in the browser and cannot be shown again.</div>' +
+        '<div class="code" id="mk-raw" style="margin-top:9px;user-select:all">' + esc(raw) + '</div>' +
+        '<div class="actions" style="margin-top:9px"><button class="btn soft" onclick="copyKey()">Copy key</button><span class="hint">scope ' + esc(scope) + '</span></div>';
+    }
+    if ($('mk-label')) $('mk-label').value = '';
+    toast('Key minted · copy it before leaving.', 'success');
+    await refreshApi();
+  } catch (err) {
+    toast('Mint failed: ' + err.message, 'error');
+  }
+}
+
+function copyKey() {
+  const el = $('mk-raw');
+  const text = el ? el.textContent : '';
+  if (!text) return;
+  const done = () => toast('Key copied.');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) { toast('Copy failed — select the key text', 'error'); }
+  ta.remove();
+}
+
+async function revokeKey(id) {
+  if (!id || !confirm('Revoke this key? Any client using it stops working on the next request.')) return;
+  try {
+    await api('/api/v1/keys/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('Key revoked.');
+    await refreshApi();
+  } catch (err) {
+    toast('Revoke failed: ' + err.message, 'error');
   }
 }
 
@@ -1262,10 +1453,6 @@ async function testApi() {
   } catch (err) {
     toast('Test failed: ' + err.message, 'error');
   }
-}
-
-function saveApi() {
-  toast('Nothing stored in the browser. Provider credentials are server environment secrets.');
 }
 
 /* ---------------------------------------------------------------- settings */

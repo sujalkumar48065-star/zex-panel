@@ -260,6 +260,11 @@ def summary(st: dict, now: int = 0) -> dict:
         stop_at = int(row.get("stop_at") or 0)
         seen = int(row.get("last_seen") or 0)
         status = str(row.get("status") or "UNKNOWN").upper()
+        # `live` is about the node answering, not about what Kaggle says. A
+        # notebook can be RUNNING in Kaggle's book while its tunnel has been
+        # dead for hours; calling that live is the exact lie that made the
+        # dashboard look healthy while every project call failed.
+        reachable = bool(seen and now - seen <= 900)
         slots[name] = {
             "slot": name,
             "ref": row.get("ref") or "",
@@ -270,7 +275,9 @@ def summary(st: dict, now: int = 0) -> dict:
             "age_s": max(0, now - started) if started else 0,
             "remaining_s": max(0, stop_at - now) if stop_at else 0,
             "last_seen": seen,
-            "live": bool(seen and now - seen <= 180) or is_alive(status),
+            "stale_s": (now - seen) if seen else 0,
+            "reachable": reachable,
+            "live": reachable,
             "url": row.get("url") or "",
             "version": row.get("version") or 0,
             "failure": row.get("failure") or "",

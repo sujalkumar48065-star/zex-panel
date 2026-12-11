@@ -1955,7 +1955,12 @@ def kaggle_status_ref(ref: str, ttl: int = 45):
     owner, slug = ref.split("/", 1)
     code, data = kaggle_call("GetKernelSessionStatus",
                              {"user_name": owner, "kernel_slug": slug})
-    payload = data.get("status") if code == 200 else data
+    if code == 200:
+        payload = dict(data) if isinstance(data, dict) else {}
+        payload["status"] = kaggle_state(data)
+        payload.setdefault("raw", data)
+    else:
+        payload = data
     if code in (403, 404):
         # A deleted kernel answers 403 "Permission 'kernels.get' was denied",
         # not 404 — the slug is gone, the key is fine. MISSING is the
@@ -2022,14 +2027,17 @@ def session_ab_summary() -> dict:
     st = session_ab()
     row = (st.get("slots") or {}).get("a") or {}
     ref = str(row.get("ref") or "")
-    if ref and str(row.get("status") or "UNKNOWN").upper() == "UNKNOWN":
+    if ref:
+        # Ask every time (the Kaggle helper caches for 45 s). Only asking when
+        # the ledger said UNKNOWN froze the first RUNNING answer forever: the
+        # dashboard kept claiming a live notebook hours after Kaggle had
+        # ended it. The node's own check-ins decide `live`; this decides what
+        # Kaggle thinks, and the two are shown separately.
         try:
-            _code, data = kaggle_status_ref(ref, ttl=60)
-            # The primary slot's helper answers with a bare status string;
-            # another ref answers with the payload dict. Accept both.
+            _code, data = kaggle_status_ref(ref, ttl=45)
             status = data.get("status") if isinstance(data, dict) else data
             version = data.get("versionNumber") if isinstance(data, dict) else 0
-            if status and str(status).upper() not in ("?", "UNKNOWN"):
+            if status and str(status).upper() not in ("?",):
                 sessions.mark_status(st, "a", str(status), "", version or 0)
         except Exception:
             pass
@@ -2053,6 +2061,26 @@ def session_ab_slot(ref: str) -> str:
     return sessions.slot_for_ref(session_ab(), ref)
 
 
+def kaggle_state(payload) -> str:
+    """Normalise whatever Kaggle answered into one uppercase word.
+
+    The v1 status endpoint omits the enum when its value is the zero value,
+    which is QUEUED. Reading that empty object as the string "None" made the
+    watchdog blind: a queued run that never started was neither dead nor a
+    zombie, so nothing ever pushed a replacement. The same endpoint also
+    returns enum names like `KernelWorkerStatus.RUNNING` on some responses.
+    """
+    if isinstance(payload, dict):
+        raw = payload.get("status") or payload.get("state") or ""
+    else:
+        raw = payload or ""
+    text = str(raw).strip()
+    if not text or text.lower() in ("none", "null", "empty"):
+        return "QUEUED"
+    text = text.rsplit(".", 1)[-1]
+    return text.upper() or "QUEUED"
+
+
 def kaggle_status(ttl: int = 45):
     """Kernel status, cached.
 
@@ -2066,7 +2094,12 @@ def kaggle_status(ttl: int = 45):
     owner, slug = ref.split("/", 1)
     code, data = kaggle_call("GetKernelSessionStatus",
                              {"user_name": owner, "kernel_slug": slug})
-    payload = data.get("status") if code == 200 else data
+    if code == 200:
+        payload = dict(data) if isinstance(data, dict) else {}
+        payload["status"] = kaggle_state(data)
+        payload.setdefault("raw", data)
+    else:
+        payload = data
     if code in (403, 404):
         payload = {"status": "MISSING"}
     if code in (200, 403, 404):
@@ -2276,12 +2309,37 @@ def default_projects() -> list:
     ]
 
 
+_PROJECT_CACHE_SAVE = {"at": 0.0}
+
+
 def project_list() -> list:
     base = default_projects()
     if PROJECTS:
-        for p in PROJECTS.list():
+        try:
+            rows = PROJECTS.list()
+        except Exception:
+            rows = []
+        now = time.time()
+        answered = int(NODE.get("answered_at") or 0)
+        # `RemoteProjects.list()` returns [] for both "no projects" and "node
+        # did not answer". The panel must tell those apart: an empty live node
+        # is the truth, while an offline node should show the last known rows
+        # marked stale instead of making every project vanish from the UI.
+        fresh = bool(rows) or (answered and now - answered < 600)
+        cache = STORE.get("project_cache") if isinstance(STORE.get("project_cache"), dict) else {}
+        if fresh:
+            clean = [{k: v for k, v in r.items() if k != "stale"} for r in rows]
+            if clean != (cache.get("rows") or []) and now - _PROJECT_CACHE_SAVE["at"] > 30:
+                with STORE_LOCK:
+                    STORE["project_cache"] = {"at": int(now), "rows": clean}
+                _PROJECT_CACHE_SAVE["at"] = now
+                store_save()
+        else:
+            rows = [dict(r, stale=True) for r in (cache.get("rows") or [])]
+        for p in rows:
             p["type"] = p["runtime"].capitalize()
             p["managed"] = True
+            p.setdefault("stale", False)
             base.append(p)
     st_code, st = kaggle_status()
     node_live = False
@@ -2318,16 +2376,23 @@ def key_hash(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def mint_key(label: str) -> dict:
-    raw = "nx_" + secrets.token_urlsafe(24)
-    rec = {"id": secrets.token_hex(4), "label": label or "master",
-           "hash": key_hash(raw), "created": int(time.time()),
+def mint_key(label: str, scope: str = "master") -> dict:
+    """Mint a key. `website` can control this panel; `master` is full admin.
+
+    The prefix is part of the contract, not decoration: a client can tell a
+    website key from an admin key without calling the panel, and the request
+    gate can refuse the dangerous routes before any handler runs.
+    """
+    scope = "website" if str(scope or "").lower() == "website" else "master"
+    raw = ("ws_" if scope == "website" else "nx_") + secrets.token_urlsafe(24)
+    rec = {"id": secrets.token_hex(4), "label": label or scope,
+           "scope": scope, "hash": key_hash(raw), "created": int(time.time()),
            "last_used": None, "uses": 0}
     with STORE_LOCK:
         STORE["keys"].append(rec)
     store_save(force=True)
-    log(f"key minted: {rec['label']} ({rec['id']})")
-    return {"id": rec["id"], "label": rec["label"], "key": raw}
+    log(f"key minted: {rec['label']} ({rec['id']}) scope {scope}")
+    return {"id": rec["id"], "label": rec["label"], "scope": scope, "key": raw}
 
 
 def key_check(raw: str) -> bool:
@@ -2343,9 +2408,17 @@ def key_check(raw: str) -> bool:
 
 def key_list() -> list:
     with STORE_LOCK:
-        return [{"id": k["id"], "label": k["label"], "created": k["created"],
-                 "last_used": k.get("last_used"), "uses": k.get("uses", 0),
-                 "masked": "nx_" + "•" * 20} for k in STORE["keys"]]
+        out = []
+        for k in STORE["keys"]:
+            scope = k.get("scope") or "master"
+            out.append({"id": k["id"], "label": k["label"],
+                        "scope": scope,
+                        "created": k["created"],
+                        "last_used": k.get("last_used"),
+                        "uses": k.get("uses", 0),
+                        "masked": ("ws_" if scope == "website" else "nx_")
+                                  + "•" * 20})
+        return out
 
 
 # ---------------------------------------------------------------- stats
@@ -7070,9 +7143,35 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(got, expected)
 
+    def _key_scope(self) -> str:
+        """The scope of the bearer key on this request, or "" for a cookie."""
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Bearer ws_"):
+            return "website"
+        if auth.startswith("Bearer nx_"):
+            return "master"
+        return ""
+
+    _WEBSITE_DENIED = (
+        "/api/v1/keys", "/api/v1/settings", "/api/v1/2fa",
+        "/api/v1/auth", "/api/v1/node", "/api/v1/render",
+        "/api/v1/github", "/api/v1/cloudflare", "/api/v1/ui",
+        "/api/v1/edge", "/api/v1/lanes", "/api/v1/devices",
+        "/api/v1/secret", "/api/v1/deploy",
+    )
+
+    def _scope_denied(self, path: str) -> bool:
+        """A website key controls projects, sessions and automation, not the
+        panel's own credentials, provider tokens or a root shell."""
+        if self._key_scope() != "website":
+            return False
+        return any(path == p or path.startswith(p + "/")
+                   or (p.endswith("s") and path.startswith(p[:-1]))
+                   for p in self._WEBSITE_DENIED)
+
     def _authed(self) -> bool:
         auth = self.headers.get("Authorization", "")
-        if auth.startswith("Bearer nx_"):
+        if auth.startswith("Bearer nx_") or auth.startswith("Bearer ws_"):
             raw = auth[7:].strip()
             bucket = "m:" + raw[-6:]
             if not rate_ok(bucket):
@@ -7324,6 +7423,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self._origin_ok(path):
             return self._json(403, {"error": "origin token required"})
+
+        if self._scope_denied(path):
+            return self._json(403, {"error": "this key controls projects, sessions "
+                                             "and automation only", "scope": "website"})
 
         if (settings().get("maintenance") and not self._authed()
                 and not path.startswith(("/api/v1/health", "/status",
@@ -7964,6 +8067,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._serve_project(path)
         if not self._origin_ok(path):
             return self._json(403, {"error": "origin token required"})
+        if self._scope_denied(path):
+            return self._json(403, {"error": "this key controls projects, sessions "
+                                             "and automation only", "scope": "website"})
         body = self._body()
 
         # ---- public webhook ingress: the token is the credential ----------
@@ -8853,7 +8959,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(e)})
 
         if path == "/api/v1/keys":
-            return self._json(201, mint_key(str(body.get("label", ""))))
+            return self._json(201, mint_key(str(body.get("label", "")),
+                                            str(body.get("scope") or "master")))
 
         if path == "/api/v1/lanes":
             return self._json(200, self._lanes_update(body))
