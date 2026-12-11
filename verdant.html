@@ -60,6 +60,15 @@
   <button data-page="automation"><span class="symbol">⟳</span>Automation</button>
   <button data-page="logs"><span class="symbol">≡</span>Logs & events</button>
  </nav>
+ <div class="nav-caption">Operations</div>
+ <nav class="nav">
+  <button data-page="bots"><span class="symbol">◉</span>Bots</button>
+  <button data-page="ai"><span class="symbol">✦</span>AI models</button>
+  <button data-page="proxies"><span class="symbol">◇</span>Proxies</button>
+  <button data-page="deployments"><span class="symbol">⇩</span>Deployments</button>
+  <button data-page="terminal"><span class="symbol">▸</span>Terminal</button>
+  <button data-page="audit"><span class="symbol">☰</span>Audit log</button>
+ </nav>
  <div class="nav-caption">Configuration</div>
  <nav class="nav">
   <button data-page="api"><span class="symbol">⌘</span>API connections</button>
@@ -210,6 +219,71 @@
  <div class="head"><div><div class="kicker">Observability</div><h1>Logs & events</h1><p>Track bot output, runtime events, automation decisions and errors.</p></div><div class="actions"><button class="btn" onclick="exportLogs()">↓ Export CSV</button><button class="btn" id="logs-refresh" onclick="refreshLogs(true)">↻ Refresh</button></div></div>
  <div class="card"><div class="cardhead"><div><h3>Event history</h3><p>Live panel log · newest last</p></div><div class="tabs" id="log-tabs"><button class="active" data-filter="all">All</button><button data-filter="runtime">Runtime</button><button data-filter="automation">Automation</button><button data-filter="error">Errors</button></div></div><div class="tablebox" data-count="log"><span class="hint" id="log-count" style="padding:6px 10px;display:inline-block">—</span></div><div class="tablebox"><table><thead><tr><th>Time</th><th>Level</th><th>Source</th><th>Event</th></tr></thead><tbody id="log-rows"></tbody></table></div></div>
  <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Bot console</h3><p>Standard output and error stream</p></div><button class="btn xs" onclick="document.getElementById('console').textContent='Console view cleared.'">Clear view</button></div><div class="cardbody"><div class="code" id="console">Reading live log…</div></div></div>
+</section>
+
+<section class="page" id="page-bots">
+ <div class="head"><div><div class="kicker">Supervision / processes</div><h1>Bots</h1><p>Projects the supervisor can keep alive, with PID, uptime and crash-loop guards.</p></div><div class="actions"><button class="btn" onclick="refreshBots()">↻ Refresh bots</button></div></div>
+ <div class="grid stats">
+  <div class="card stat"><div class="statlabel">SUPERVISED <span class="staticon">◉</span></div><div class="statvalue" id="bot-stat-total">—</div><div class="statnote">project records</div></div>
+  <div class="card stat"><div class="statlabel">RUNNING <span class="staticon">▸</span></div><div class="statvalue" id="bot-stat-running">—</div><div class="statnote">process alive now</div></div>
+  <div class="card stat"><div class="statlabel">AUTORESTART <span class="staticon">↻</span></div><div class="statvalue" id="bot-stat-auto">—</div><div class="statnote">supervised by the panel</div></div>
+  <div class="card stat"><div class="statlabel">RESTARTS 1H <span class="staticon">!</span></div><div class="statvalue" id="bot-stat-restarts">—</div><div class="statnote">loop guard at 8</div></div>
+ </div>
+ <div class="card"><div class="cardhead"><div><h3>Supervised bots</h3><p id="bot-summary">Reading the project supervisor…</p></div><span class="tag gray" id="bot-badge">—</span></div><div class="tablebox"><table><thead><tr><th>Bot</th><th>Runtime</th><th>Status</th><th>PID</th><th>Uptime</th><th>Autorestart</th><th>Actions</th></tr></thead><tbody id="bot-rows"><tr><td colspan="7" class="hint">Reading bots…</td></tr></tbody></table></div></div>
+ <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Bot console</h3><p id="bot-console-title">Choose Logs on a bot to read its output.</p></div></div><div class="cardbody"><div class="code" id="bot-console">No log selected.</div></div></div>
+</section>
+
+<section class="page" id="page-ai">
+ <div class="head"><div><div class="kicker">Integrations / models</div><h1>AI models</h1><p>Provider lanes, model catalogue and task routing. Keys stay server-side.</p></div><div class="actions"><button class="btn" onclick="aiAction('sync')">↻ Sync models</button><button class="btn" onclick="aiAction('discover')">Discover</button><button class="btn" onclick="aiAction('scan')">Scan local</button></div></div>
+ <div class="grid stats">
+  <div class="card stat"><div class="statlabel">PROVIDERS <span class="staticon">✦</span></div><div class="statvalue" id="ai-stat-providers">—</div><div class="statnote" id="ai-stat-ready">— ready</div></div>
+  <div class="card stat"><div class="statlabel">MODELS <span class="staticon">▤</span></div><div class="statvalue" id="ai-stat-models">—</div><div class="statnote">catalogue entries</div></div>
+  <div class="card stat"><div class="statlabel">REQUESTS TODAY <span class="staticon">⇄</span></div><div class="statvalue" id="ai-stat-requests">—</div><div class="statnote" id="ai-stat-tokens">— tokens</div></div>
+  <div class="card stat"><div class="statlabel">LANE <span class="staticon">⌁</span></div><div class="statvalue" id="ai-stat-lane">—</div><div class="statnote">selected route</div></div>
+ </div>
+ <div class="grid cols">
+  <div class="card"><div class="cardhead"><div><h3>Providers</h3><p>Key state and per-provider usage</p></div></div><div class="tablebox"><table><thead><tr><th>Provider</th><th>Limit</th><th>Key</th><th>Models</th><th>Today</th></tr></thead><tbody id="ai-provider-rows"><tr><td colspan="5" class="hint">Reading providers…</td></tr></tbody></table></div></div>
+  <div class="stack"><div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Route a task</h3><div class="formgrid"><div class="field"><label>Task</label><select id="ai-route-task"><option>chat</option><option>code</option><option>reason</option><option>fast</option><option>long</option><option>vision</option></select></div><div class="field"><label>&nbsp;</label><button class="btn soft" onclick="pickRoute()">Pick lane</button></div></div><div class="code" id="ai-route-out" style="margin-top:12px">No route picked.</div></div><div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Test a model</h3><div class="field"><label>Model id</label><input id="ai-model" value="pollinations:openai-fast"></div><div class="field" style="margin-top:10px"><label>Prompt</label><input id="ai-prompt" value="say ok"></div><button class="btn primary" style="margin-top:11px" onclick="aiAsk()">Send</button><div class="code" id="ai-answer" style="margin-top:11px;max-height:220px">No answer yet.</div></div></div>
+ </div>
+ <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Model catalogue</h3><p>Click a row to load it into the tester</p></div><input id="ai-filter" placeholder="Filter models…" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:10px;max-width:210px" oninput="filterModels()"></div><div class="tablebox"><table><thead><tr><th>Model id</th><th>Provider</th><th>Ready</th></tr></thead><tbody id="ai-model-rows"><tr><td colspan="3" class="hint">Reading the catalogue…</td></tr></tbody></table></div></div>
+</section>
+
+<section class="page" id="page-proxies">
+ <div class="head"><div><div class="kicker">Network / pool</div><h1>Proxies</h1><p>Alive-only pool used by lanes that rate-limit by IP. Country and lane stay visible.</p></div><div class="actions"><button class="btn" onclick="proxyAction('fetch')">Fetch + check</button><button class="btn" onclick="proxyAction('validate')">Check slice</button><button class="btn danger" onclick="proxyAction('drop')">Drop dead</button></div></div>
+ <div class="grid stats">
+  <div class="card stat"><div class="statlabel">IN POOL <span class="staticon">◇</span></div><div class="statvalue" id="proxy-stat-total">—</div><div class="statnote" id="proxy-stat-target">— target</div></div>
+  <div class="card stat"><div class="statlabel">ALIVE <span class="staticon">✓</span></div><div class="statvalue" id="proxy-stat-alive">—</div><div class="statnote" id="proxy-stat-dead">— dead</div></div>
+  <div class="card stat"><div class="statlabel">P50 LATENCY <span class="staticon">⌁</span></div><div class="statvalue" id="proxy-stat-p50">—</div><div class="statnote">real HTTPS fetch</div></div>
+  <div class="card stat"><div class="statlabel">ON DISK <span class="staticon">▤</span></div><div class="statvalue" id="proxy-stat-disk">—</div><div class="statnote" id="proxy-stat-sources">— sources</div></div>
+ </div>
+ <div class="grid cols">
+  <div class="card"><div class="cardhead"><div><h3>Live pool</h3><p id="proxy-msg">Masked, fastest first</p></div><span class="tag gray" id="proxy-badge">—</span></div><div class="tablebox"><table><thead><tr><th>Proxy</th><th>Lane</th><th>Latency</th><th>Requests</th><th>Checked</th></tr></thead><tbody id="proxy-rows"><tr><td colspan="5" class="hint">Reading the pool…</td></tr></tbody></table></div></div>
+  <div class="stack"><div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Lane pools</h3><div id="proxy-lanes"><div class="empty">Reading lane stats…</div></div><div class="notice" style="margin-bottom:0">A proxy is alive only after it carries a real HTTPS fetch. A provider outage cannot mark it dead.</div></div><div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">External source</h3><p class="hint">Alive-only list for another tool, checked in the last 15 minutes.</p><div class="code" id="proxy-source">/api/v1/proxies/source?format=txt</div><button class="btn soft" style="margin-top:10px" onclick="copyProxySource()">Copy URL</button></div></div>
+ </div>
+</section>
+
+<section class="page" id="page-deployments">
+ <div class="head"><div><div class="kicker">Compute / releases</div><h1>Deployments</h1><p>Render service deploys, newest first. A deploy id is the same one Render shows.</p></div><div class="actions"><button class="btn" onclick="refreshDeployments()">↻ Refresh</button></div></div>
+ <div class="card"><div class="cardhead"><div><h3>Recent deploys</h3><p id="deploy-summary">Reading Render…</p></div><span class="tag gray" id="deploy-count">—</span></div><div class="tablebox"><table><thead><tr><th>Project</th><th>Commit</th><th>Status</th><th>When</th><th>Deploy id</th></tr></thead><tbody id="deploy-rows"><tr><td colspan="5" class="hint">Reading deployments…</td></tr></tbody></table></div></div>
+</section>
+
+<section class="page" id="page-terminal">
+ <div class="head"><div><div class="kicker">Execution / node shell</div><h1>Terminal</h1><p>Run a command on the node with a remembered working directory. No browser shell is exposed.</p></div><div class="actions"><button class="btn" onclick="termReset()">Reset shell</button></div></div>
+ <div class="grid cols">
+  <div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Command</h3><div class="formgrid"><div class="field"><label>Shell session</label><input id="term-session" value="default"></div><div class="field"><label>Working directory</label><input id="term-cwd" value="/root" readonly></div><div class="field full"><label>Command</label><input id="term-cmd" value="pwd" spellcheck="false" onkeydown="if(event.key==='Enter')termRun()"></div></div><div class="actions" style="margin-top:12px"><button class="btn primary" onclick="termRun()">▸ Run</button><span class="hint">Runs on the Kaggle node, not in this browser.</span></div><div class="code" id="term-output" style="margin-top:12px;min-height:190px;max-height:430px">Ready. The shell remembers cd between commands.</div></div>
+  <div class="stack"><div class="card pad"><h3 style="font-size:12px;margin:0 0 10px">Recent history</h3><div id="term-history"><div class="empty">No commands yet.</div></div></div><div class="card pad"><h3 style="font-size:12px;margin:0 0 10px">Safety</h3><p class="hint">The terminal is authenticated and runs through the node token. Output is capped by the node timeout. Destructive commands are your responsibility.</p></div></div>
+ </div>
+</section>
+
+<section class="page" id="page-audit">
+ <div class="head"><div><div class="kicker">System / accountability</div><h1>Audit log</h1><p>Every sign-in, key change, deploy, cleanup and project action, newest first.</p></div><div class="actions"><button class="btn" onclick="refreshAudit()">↻ Refresh</button></div></div>
+ <div class="grid stats">
+  <div class="card stat"><div class="statlabel">ENTRIES <span class="staticon">☰</span></div><div class="statvalue" id="audit-stat-rows">—</div><div class="statnote" id="audit-stat-cap">— held</div></div>
+  <div class="card stat"><div class="statlabel">LOGINS <span class="staticon">▸</span></div><div class="statvalue" id="audit-stat-logins">—</div><div class="statnote">in this ring</div></div>
+  <div class="card stat"><div class="statlabel">PROJECTS <span class="staticon">▣</span></div><div class="statvalue" id="audit-stat-projects">—</div><div class="statnote">create / start / stop</div></div>
+  <div class="card stat"><div class="statlabel">FAILED AUTH <span class="staticon">!</span></div><div class="statvalue" id="audit-stat-fails">—</div><div class="statnote">password or 2FA</div></div>
+ </div>
+ <div class="card"><div class="cardhead"><div><h3>Audit trail</h3><p id="audit-summary">Newest first</p></div></div><div class="tablebox"><table><thead><tr><th>Time</th><th>Action</th><th>Detail</th><th>Actor</th></tr></thead><tbody id="audit-rows"><tr><td colspan="4" class="hint">Reading the audit ring…</td></tr></tbody></table></div></div>
 </section>
 
 <section class="page" id="page-api">

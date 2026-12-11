@@ -188,6 +188,23 @@ else:
     check("no phantom project in the list",
           "checkup-probe" not in [x.get("id") for x in (listed.get("projects") or [])])
 
+# ---------------------------------------------------------------- operations pages
+for path, key, label in [
+        ("/api/v1/bots", "bots", "bots"),
+        ("/api/v1/ai/providers", "providers", "AI providers"),
+        ("/api/v1/ai/models", "models", "AI model catalogue"),
+        ("/api/v1/proxies", "summary", "proxy pool"),
+        ("/api/v1/deployments", "deployments", "deployments"),
+        ("/api/v1/audit", "rows", "audit ring"),
+        ("/api/v1/term", "sessions", "terminal sessions")]:
+    code, data, _, _ = jget(path)
+    check("operations: %s answers" % label, code == 200 and key in (data or {}), code)
+
+code, html, _ = req("/")
+page_blob = html.decode("utf-8", "replace")
+for page in ("bots", "ai", "proxies", "deployments", "terminal", "audit"):
+    check("Verdant has the %s page" % page, ('id="page-%s"' % page) in page_blob)
+
 # ---------------------------------------------------------------- no secrets in the bundle
 code, js, _ = req("/verdant.js")
 blob = js.decode("utf-8", "replace")

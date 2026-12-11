@@ -26,7 +26,8 @@ const PAGES = {
   dashboard: 'Dashboard', projects: 'Projects', sessions: 'Sessions',
   files: 'File manager', commands: 'Run & commands', metrics: 'Resource metrics',
   automation: 'Automation', logs: 'Logs & events', api: 'API connections',
-  settings: 'Settings',
+  settings: 'Settings', bots: 'Bots', ai: 'AI models', proxies: 'Proxies',
+  deployments: 'Deployments', terminal: 'Terminal', audit: 'Audit log',
 };
 
 /* ---------------------------------------------------------------- helpers */
@@ -218,6 +219,12 @@ function go(name, silent) {
   if (name === 'logs') { refreshLogs(true).catch(() => {}); }
   if (name === 'api') { refreshApi().catch(() => {}); }
   if (name === 'settings') { refreshSettings().catch(() => {}); }
+  if (name === 'bots') { refreshBots().catch(() => {}); }
+  if (name === 'ai') { refreshAI().catch(() => {}); }
+  if (name === 'proxies') { refreshProxies().catch(() => {}); }
+  if (name === 'deployments') { refreshDeployments().catch(() => {}); }
+  if (name === 'terminal') { refreshTerm().catch(() => {}); }
+  if (name === 'audit') { refreshAudit().catch(() => {}); }
   if (name === 'dashboard') { renderDashboard(); }
 }
 
@@ -1576,6 +1583,335 @@ async function revokeDevice(id) {
   } catch (err) {
     toast('Revoke failed: ' + err.message, 'error');
   }
+}
+
+/* ---------------------------------------------------------------- bots */
+
+async function refreshBots() {
+  const d = await api('/api/v1/bots');
+  S.bots = (d.bots || []).filter((b) => b.runtime !== 'external');
+  renderBots();
+}
+
+function renderBots() {
+  const bots = S.bots || [];
+  const running = bots.filter((b) => String(b.status).toUpperCase() === 'RUNNING');
+  const auto = bots.filter((b) => b.autorestart);
+  const restarts = bots.reduce((a, b) => a + (b.restarts_1h || 0), 0);
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('bot-stat-total', bots.length);
+  set('bot-stat-running', running.length);
+  set('bot-stat-auto', auto.length);
+  set('bot-stat-restarts', restarts);
+  set('bot-summary', bots.length + ' supervised · ' + running.length + ' running · ' + auto.length + ' on autorestart');
+  setTag($('bot-badge'), running.length ? 'live' : 'idle', running.length ? 'green' : 'amber');
+  const body = $('bot-rows');
+  if (!body) return;
+  if (!bots.length) {
+    body.innerHTML = '<tr><td colspan="7" class="empty">No supervised bots. Create a worker project and start it.</td></tr>';
+    return;
+  }
+  body.innerHTML = bots.map((b) => {
+    const status = b.status || 'UNKNOWN';
+    return '<tr><td><b>' + esc(b.name || b.id) + '</b><div class="hint">' + esc(b.id) + '</div></td>' +
+      '<td>' + esc(b.runtime || 'worker') + '</td>' +
+      '<td><span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
+      '<td>' + esc(b.pid || '—') + '</td>' +
+      '<td>' + esc(b.uptime_s ? fmtDur(b.uptime_s) : '—') + '</td>' +
+      '<td><label class="toggle"><input type="checkbox" ' + (b.autorestart ? 'checked' : '') +
+        ' onchange="botAction(\'' + esc(b.id) + '\',\'autorestart\',this.checked)"><span></span></label></td>' +
+      '<td><div class="tableactions">' +
+        '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'start\')">Start</button>' +
+        '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'restart\')">Restart</button>' +
+        '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'stop\')">Stop</button>' +
+        '<button class="btn xs" onclick="botLogs(\'' + esc(b.id) + '\')">Logs</button>' +
+      '</div></td></tr>';
+  }).join('');
+}
+
+async function botAction(id, action, value) {
+  try {
+    await api('/api/v1/bots/' + encodeURIComponent(id) + '/action', {
+      method: 'POST', body: JSON.stringify({ action, value }),
+    });
+    toast('Bot ' + action + ' requested · ' + id);
+    await refreshBots();
+  } catch (err) {
+    toast('Bot action failed: ' + err.message, 'error');
+  }
+}
+
+async function botLogs(id) {
+  const title = $('bot-console-title');
+  const out = $('bot-console');
+  if (title) title.textContent = 'Logs · ' + id;
+  if (out) out.textContent = 'Reading logs…';
+  try {
+    const r = await api('/api/v1/bots/' + encodeURIComponent(id) + '/logs?n=200');
+    if (out) out.textContent = (r.logs || []).map((l) => clock(l.t) + '  ' + String(l.level || '') + '  ' + l.msg).join('\n') || 'No lines yet.';
+  } catch (err) {
+    if (out) out.textContent = 'Logs failed: ' + err.message;
+  }
+}
+
+/* ---------------------------------------------------------------- ai */
+
+async function refreshAI() {
+  const [p, m, st] = await Promise.all([
+    api('/api/v1/ai/providers'),
+    api('/api/v1/ai/models'),
+    api('/api/v1/ai/stats').catch(() => ({})),
+  ]);
+  S.aiProviders = p.providers || [];
+  S.aiModels = m.models || [];
+  S.aiStats = st || {};
+  renderAI();
+}
+
+function renderAI() {
+  const provs = S.aiProviders || [];
+  const models = S.aiModels || [];
+  const usage = (S.aiStats && S.aiStats.usage_today) || {};
+  const reqs = Object.values(usage).reduce((a, r) => a + (r.requests || 0), 0);
+  const tokens = Object.values(usage).reduce((a, r) => a + (r.tokens || 0), 0);
+  const ready = provs.filter((r) => r.ready);
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('ai-stat-providers', provs.length);
+  set('ai-stat-ready', ready.length + ' ready');
+  set('ai-stat-models', models.length);
+  set('ai-stat-requests', reqs);
+  set('ai-stat-tokens', tokens.toLocaleString() + ' tokens');
+  const body = $('ai-provider-rows');
+  if (body) {
+    body.innerHTML = provs.map((r) => '<tr><td><b>' + esc(r.id) + '</b></td>' +
+      '<td><span class="tag ' + (r.limit === 'ip' ? 'amber' : 'gray') + '">' + esc(r.limit) + '</span></td>' +
+      '<td>' + (r.needs_key ? (r.key_set ? '<span class="tag green">set</span>' : '<span class="tag amber">' + esc(r.key_env) + '</span>') : '<span class="hint">none</span>') + '</td>' +
+      '<td>' + esc(r.models || 0) + '</td>' +
+      '<td>' + esc((r.usage && r.usage.requests) || 0) + ' / ' + esc(((r.usage && r.usage.tokens) || 0).toLocaleString()) + '</td></tr>').join('')
+      || '<tr><td colspan="5" class="empty">No provider lanes yet. Use Sync models.</td></tr>';
+  }
+  renderAIModels();
+}
+
+function renderAIModels() {
+  const body = $('ai-model-rows');
+  if (!body) return;
+  const filter = String(($('ai-filter') || {}).value || '').toLowerCase();
+  const rows = (S.aiModels || []).filter((m) => !filter || String(m.id).toLowerCase().includes(filter)).slice(0, 300);
+  body.innerHTML = rows.map((m) => '<tr style="cursor:pointer" onclick="selectAIModel(\'' + esc(m.id) + '\')">' +
+    '<td><b>' + esc(m.id) + '</b></td><td>' + esc(m.provider) + '</td>' +
+    '<td><span class="tag ' + (m.ready ? 'green' : 'gray') + '">' + (m.ready ? 'ready' : 'key needed') + '</span></td></tr>').join('')
+    || '<tr><td colspan="3" class="empty">No models match. Try Sync models.</td></tr>';
+}
+
+function filterModels() { renderAIModels(); }
+function selectAIModel(id) { if ($('ai-model')) $('ai-model').value = id; toast('Model loaded into the tester.'); }
+
+async function aiAction(what) {
+  try {
+    const r = await api('/api/v1/ai/' + what, { method: 'POST', body: '{}' });
+    toast('AI ' + what + ' done' + (r && r.added ? ' · ' + (r.added.length || r.added) + ' added' : ''));
+    await refreshAI();
+  } catch (err) {
+    toast('AI ' + what + ' failed: ' + err.message, 'error');
+  }
+}
+
+async function pickRoute() {
+  const task = String(($('ai-route-task') || {}).value || 'chat');
+  const out = $('ai-route-out');
+  if (out) out.textContent = 'Picking a lane…';
+  try {
+    const r = await api('/api/v1/ai/route?task=' + encodeURIComponent(task));
+    if (out) out.textContent = JSON.stringify(r, null, 2);
+    const lane = $('ai-stat-lane');
+    if (lane) lane.textContent = (r.provider || r.lane || '—');
+  } catch (err) {
+    if (out) out.textContent = 'Route failed: ' + err.message;
+  }
+}
+
+async function aiAsk() {
+  const model = String(($('ai-model') || {}).value || '').trim();
+  const prompt = String(($('ai-prompt') || {}).value || '').trim();
+  const out = $('ai-answer');
+  if (!prompt) { toast('Write a prompt first.', 'warning'); return; }
+  if (out) out.textContent = 'Sending…';
+  try {
+    const r = await api('/api/v1/ai/chat', {
+      method: 'POST',
+      body: JSON.stringify({ model, prompt, max_tokens: 256 }),
+    });
+    const text = (((r.choices || [])[0] || {}).message || {}).content || JSON.stringify(r, null, 2);
+    if (out) out.textContent = text + (r.ms ? '\n\n· ' + r.provider + ' · ' + r.ms + ' ms · ' + r.tokens + ' tokens' : '');
+  } catch (err) {
+    if (out) out.textContent = 'Chat failed: ' + err.message;
+  }
+}
+
+/* ---------------------------------------------------------------- proxies */
+
+async function refreshProxies() {
+  const [st, live] = await Promise.all([
+    api('/api/v1/proxies').catch(() => ({})),
+    api('/api/v1/proxies/live?n=80').catch(() => ({ proxies: [] })),
+  ]);
+  S.proxies = st || {};
+  S.proxyLive = live.proxies || [];
+  renderProxies();
+}
+
+function renderProxies() {
+  const st = S.proxies || {};
+  const sum = st.summary || {};
+  const lanes = st.lanes || {};
+  const rows = S.proxyLive || [];
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('proxy-stat-total', (sum.total || 0).toLocaleString());
+  set('proxy-stat-target', (sum.target || 0).toLocaleString() + ' target');
+  set('proxy-stat-alive', (sum.alive || 0).toLocaleString());
+  set('proxy-stat-dead', (sum.dead || 0).toLocaleString() + ' dead · ' + (sum.unchecked || 0).toLocaleString() + ' unchecked');
+  set('proxy-stat-p50', (sum.p50_ms || 0) + ' ms');
+  set('proxy-stat-disk', (sum.db_mb || 0) + ' MB');
+  set('proxy-stat-sources', (st.sources || 0) + ' sources · every ' + Math.round((st.interval || 300) / 60) + 'm');
+  set('proxy-msg', rows.length + ' fastest alive · masked');
+  setTag($('proxy-badge'), (sum.alive || 0) ? 'pool live' : 'pool empty', (sum.alive || 0) ? 'green' : 'amber');
+  const body = $('proxy-rows');
+  if (body) {
+    body.innerHTML = rows.map((r) => '<tr><td>' + esc(r.proxy) + '</td><td>' + esc(r.lane || '—') + '</td>' +
+      '<td>' + esc(r.ms) + ' ms</td><td>' + esc(r.requests || 0) + '</td>' +
+      '<td>' + esc(r.checked ? ago(r.checked) : '—') + '</td></tr>').join('')
+      || '<tr><td colspan="5" class="empty">Pool is empty. Point it at a source or use Fetch + check.</td></tr>';
+  }
+  const laneBox = $('proxy-lanes');
+  if (laneBox) {
+    const names = Object.keys(lanes);
+    laneBox.innerHTML = names.map((k) => {
+      const v = lanes[k] || {};
+      return '<div class="metricline"><span>' + esc(k) + '</span><b>' + esc(v.alive || 0) + ' alive · ' + esc(v.p50_ms || 0) + ' ms</b></div>' +
+        '<div class="meter"><i style="width:' + clamp(100 * (v.alive || 0) / Math.max(1, v.ips || 1)) + '%"></i></div>';
+    }).join('') || '<div class="empty">No lane checked yet.</div>';
+  }
+  const src = $('proxy-source');
+  if (src) src.textContent = location.origin + '/api/v1/proxies/source?format=txt';
+}
+
+async function proxyAction(what) {
+  const path = what === 'fetch' ? '/api/v1/proxies/fetch'
+    : what === 'drop' ? '/api/v1/proxies/drop' : '/api/v1/proxies/validate';
+  const body = what === 'fetch' ? { limit: 400, check: 400 }
+    : what === 'drop' ? { age: 86400, min_fails: 3 } : { size: 400 };
+  try {
+    const r = await api(path, { method: 'POST', body: JSON.stringify(body) });
+    toast(what + ' · ' + JSON.stringify(r).slice(0, 120));
+    await refreshProxies();
+  } catch (err) {
+    toast('Proxy ' + what + ' failed: ' + err.message, 'error');
+  }
+}
+
+function copyProxySource() {
+  const text = location.origin + '/api/v1/proxies/source?format=txt';
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(() => toast('Source URL copied.')).catch(() => fallbackCopy(text, () => toast('Source URL copied.')));
+  } else {
+    fallbackCopy(text, () => toast('Source URL copied.'));
+  }
+}
+
+/* ---------------------------------------------------------------- deployments */
+
+async function refreshDeployments() {
+  const d = await api('/api/v1/deployments');
+  S.deployments = d.deployments || [];
+  renderDeployments();
+}
+
+function renderDeployments() {
+  const rows = S.deployments || [];
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('deploy-count', rows.length + ' DEPLOYS');
+  set('deploy-summary', rows.length ? 'Newest first · Render service history' : 'No deploys returned by Render.');
+  const body = $('deploy-rows');
+  if (!body) return;
+  body.innerHTML = rows.map((d) => '<tr><td><b>' + esc(d.project) + '</b></td>' +
+    '<td><code>' + esc(d.commit || '—') + '</code></td>' +
+    '<td><span class="tag ' + tagClass(d.status) + '">' + esc(d.status) + '</span></td>' +
+    '<td>' + esc(d.when ? stamp(Math.floor(new Date(d.when).getTime() / 1000)) : '—') + '</td>' +
+    '<td><span class="hint">' + esc(d.id || '—') + '</span></td></tr>').join('')
+    || '<tr><td colspan="5" class="empty">No deployments found.</td></tr>';
+}
+
+/* ---------------------------------------------------------------- terminal */
+
+async function refreshTerm() {
+  try {
+    const r = await api('/api/v1/term');
+    const sessions = r.sessions || [];
+    const sid = String(($('term-session') || {}).value || 'default');
+    const cur = sessions.find((s) => s.session === sid) || sessions[0] || {};
+    if ($('term-cwd')) $('term-cwd').value = cur.cwd || '/root';
+    renderTermHistory(cur.history || []);
+  } catch (e) {}
+}
+
+function renderTermHistory(hist) {
+  const box = $('term-history');
+  if (!box) return;
+  box.innerHTML = (hist || []).slice(-12).reverse().map((cmd) =>
+    '<div class="metricline"><span class="hint">$</span><b style="font-family:ui-monospace,monospace;font-weight:600;font-size:9px;overflow:hidden;text-overflow:ellipsis">' +
+    esc(cmd) + '</b></div>').join('') || '<div class="empty">No commands yet.</div>';
+}
+
+async function termRun() {
+  const cmd = String(($('term-cmd') || {}).value || '').trim();
+  const sid = String(($('term-session') || {}).value || 'default');
+  const out = $('term-output');
+  if (!cmd) { toast('Type a command first.', 'warning'); return; }
+  if (out) out.textContent = '$ ' + cmd + '\n\nRunning…';
+  try {
+    const r = await api('/api/v1/term', {
+      method: 'POST', body: JSON.stringify({ cmd, session: sid, timeout: 120 }),
+    });
+    if (out) out.textContent = '$ ' + cmd + '\n' + (r.out || '(no output)') + '\n\n· exit ' + r.code + ' · ' + r.ms + ' ms · cwd ' + r.cwd;
+    if ($('term-cwd')) $('term-cwd').value = r.cwd || '/root';
+    await refreshTerm();
+  } catch (err) {
+    if (out) out.textContent = '$ ' + cmd + '\n\n' + err.message;
+  }
+}
+
+async function termReset() {
+  const sid = String(($('term-session') || {}).value || 'default');
+  try {
+    await api('/api/v1/term/reset', { method: 'POST', body: JSON.stringify({ session: sid }) });
+    if ($('term-output')) $('term-output').textContent = 'Shell reset. Working directory is /root.';
+    await refreshTerm();
+    toast('Terminal reset.');
+  } catch (err) {
+    toast('Reset failed: ' + err.message, 'error');
+  }
+}
+
+/* ---------------------------------------------------------------- audit */
+
+async function refreshAudit() {
+  const a = await api('/api/v1/audit');
+  const rows = a.rows || [];
+  S.audit = rows;
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
+  set('audit-stat-rows', rows.length);
+  set('audit-stat-cap', (a.cap || 600) + ' held');
+  set('audit-stat-logins', rows.filter((r) => String(r.action || '') === 'login').length);
+  set('audit-stat-projects', rows.filter((r) => String(r.action || '').indexOf('project') === 0).length);
+  set('audit-stat-fails', rows.filter((r) => String(r.action || '').indexOf('failed') >= 0).length);
+  set('audit-summary', rows.length + ' entries · newest first');
+  const body = $('audit-rows');
+  if (!body) return;
+  body.innerHTML = rows.map((r) => '<tr><td>' + esc(clock(r.t)) + '</td>' +
+    '<td><span class="tag ' + (String(r.action).indexOf('failed') >= 0 ? 'red' : 'gray') + '">' + esc(r.action) + '</span></td>' +
+    '<td>' + esc(r.detail || '—') + '</td><td>' + esc(r.who || 'admin') + '</td></tr>').join('')
+    || '<tr><td colspan="4" class="empty">Nothing recorded yet.</td></tr>';
 }
 
 /* ---------------------------------------------------------------- boot */
