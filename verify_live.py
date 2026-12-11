@@ -157,14 +157,7 @@ probe = p.get("id")
 if node_live:
     check("new project is created stopped", code == 201 and bool(probe) and p.get("status") == "STOPPED"
           and p.get("autostart") is False, (code, p.get("status"), p.get("autostart")))
-else:
-    check("create while offline is queued, not lost", code == 202 and p.get("pending") is True
-          and p.get("autostart") is False, (code, p.get("status")))
-if probe:
-    listed = jget("/api/v1/projects")[1] or {}
-    check("queued project appears in the list",
-          probe in [x.get("id") for x in (listed.get("projects") or [])], probe)
-    if node_live:
+    if probe:
         req("/api/v1/projects/%s/files/mkdir" % probe, "POST", {"path": "sub"})
         req("/api/v1/projects/%s/files" % probe, "POST", {"path": "sub/a.txt", "content": "aGk="})
         code, body, _ = req("/api/v1/projects/%s/files/raw?path=sub/a.txt" % probe)
@@ -182,9 +175,18 @@ if probe:
             code, out, _, _ = jget("/api/v1/projects/%s/action" % probe, "POST", {"action": act})
             stt = ((out or {}).get("project") or {}).get("status")
             check("project %s" % act, code == 200 and stt == ("RUNNING" if act == "start" else "STOPPED"), stt)
-    code, _, _ = req("/api/v1/projects/%s" % probe, "DELETE")
-    check("disposable project deleted", code == 200, code)
-    check("deleted project is gone", req("/api/v1/projects/%s" % probe)[0] == 404)
+        code, _, _ = req("/api/v1/projects/%s" % probe, "DELETE")
+        check("disposable project deleted", code == 200, code)
+        check("deleted project is gone", req("/api/v1/projects/%s" % probe)[0] == 404)
+else:
+    # No lane, no project. Create must refuse clearly and leave no phantom
+    # row behind: the operator can retry once Session A is answering.
+    check("create without a lane fails clearly", code in (400, 503), code)
+    check("failed create says why", bool((created or {}).get("error")), (created or {}).get("error"))
+    check("failed create leaves no phantom project", not probe, probe)
+    listed = jget("/api/v1/projects")[1] or {}
+    check("no phantom project in the list",
+          "checkup-probe" not in [x.get("id") for x in (listed.get("projects") or [])])
 
 # ---------------------------------------------------------------- no secrets in the bundle
 code, js, _ = req("/verdant.js")
