@@ -123,7 +123,8 @@ DEVICE_TTL = int(os.environ.get("NEXORA_DEVICE_TTL", str(180 * 24 * 3600)))
 STORE_LOCK = threading.Lock()
 NODE = {}
 PROJECTS = None
-STORE = {"projects": [], "keys": [], "settings": {}, "ui": {}}
+STORE = {"projects": [], "keys": [], "settings": {}, "ui": {},
+         "project_cache": {}, "pending_projects": {}}
 # The sha of data/store.json this process last read or wrote. A second origin
 # serves the same store, so a change made on one has to become visible on the
 # other without a restart — otherwise the hot standby answers with the page as
@@ -502,6 +503,14 @@ def _store_apply(text: str) -> bool:
             # from the studio takes effect on the next request; a Render
             # deploy is for code, not for copy.
             "ui": data.get("ui") if isinstance(data.get("ui"), dict) else {},
+            # The last project records the node showed, and creations the
+            # operator asked for while no lane was up. Both are state: the
+            # first keeps an offline panel useful, the second is a promise the
+            # reconciler must still keep after a restart.
+            "project_cache": data.get("project_cache")
+                              if isinstance(data.get("project_cache"), dict) else {},
+            "pending_projects": data.get("pending_projects")
+                                if isinstance(data.get("pending_projects"), dict) else {},
         }
     return True
 
@@ -575,7 +584,7 @@ def store_load() -> None:
         log(f"store candidate {name} unusable", "WARN")
     with STORE_LOCK:
         STORE = {"projects": [], "keys": [], "settings": dict(DEFAULT_SETTINGS),
-                 "ui": {}}
+                 "ui": {}, "project_cache": {}, "pending_projects": {}}
     log("store: no usable copy, starting empty", "WARN")
 
 
@@ -2366,6 +2375,12 @@ def project_list() -> list:
             p.setdefault("status", "EMPTY" if runtime == "static" else "STOPPED")
             p.setdefault("entry", p.get("entry") or "main.py")
             base.append(p)
+    # Anything the operator created while no lane was up belongs in the same
+    # list: it is a real request, waiting for the node, not a lost click.
+    known = {str(p.get("id") or "") for p in base}
+    for p in pending_project_list():
+        if str(p.get("id") or "") not in known:
+            base.append(p)
     st_code, st = kaggle_status()
     node_live = False
     if st != "RUNNING" and node_base():
@@ -2393,6 +2408,150 @@ def project_list() -> list:
         elif p["id"] == "nexora-cloud":
             p["status"] = "RUNNING"
     return base
+
+
+# ------------------------------------------------------- pending projects
+
+PENDING_LOCK = threading.Lock()
+_OFFLINE_WORDS = ("routable lane", "no lane answered", "not connected",
+                  "node not connected", "timed out", "offline", "node token")
+
+
+def pending_shape(pid: str, row: dict) -> dict:
+    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+    runtime = str(payload.get("runtime") or "worker")
+    return {
+        "id": pid,
+        "name": payload.get("name") or pid,
+        "runtime": runtime,
+        "type": runtime.capitalize(),
+        "entry": payload.get("entry") or "main.py",
+        "start_cmd": payload.get("start_cmd") or payload.get("cmd") or "",
+        "autostart": False,
+        "status": "PENDING",
+        "pending": True,
+        "managed": True,
+        "stale": False,
+        "note": payload.get("note") or "",
+        "created": int(row.get("created") or 0),
+    }
+
+
+def pending_project_list() -> list:
+    pend = STORE.get("pending_projects")
+    if not isinstance(pend, dict):
+        return []
+    return [pending_shape(pid, row) for pid, row in pend.items()
+            if isinstance(row, dict)]
+
+
+def pending_project_get(pid: str):
+    pend = STORE.get("pending_projects")
+    if isinstance(pend, dict) and isinstance(pend.get(pid), dict):
+        return pending_shape(pid, pend[pid])
+    return None
+
+
+def pending_project_add(body: dict) -> dict:
+    """Accept a create while no lane is up, and keep the exact intent.
+
+    A 503 on the create button is a dead end for the operator. The record is
+    stored with the same payload the node would have received and the
+    reconciler applies it as soon as an agent answers. Nothing is started:
+    autostart is forced off, exactly like a live create.
+    """
+    name = str(body.get("name") or body.get("id") or "").strip()
+    if not name:
+        raise ValueError("name required")
+    payload = dict(body or {})
+    payload["name"] = name
+    payload["runtime"] = str(payload.get("runtime") or "worker")
+    payload["entry"] = str(payload.get("entry") or "main.py")
+    payload["autostart"] = False
+    base = projectmod._safe_name(body.get("id") or name)
+    with PENDING_LOCK:
+        pend = STORE.get("pending_projects")
+        if not isinstance(pend, dict):
+            pend = {}
+        cache = STORE.get("project_cache") if isinstance(STORE.get("project_cache"), dict) else {}
+        taken = set(pend) | {str(r.get("id")) for r in (cache.get("rows") or []) if isinstance(r, dict)}
+        pid = base
+        while pid in taken:
+            pid = base + "-" + secrets.token_hex(2)
+        payload["id"] = pid
+        pend[pid] = {"payload": payload, "created": int(time.time())}
+        STORE["pending_projects"] = pend
+    store_save(True)
+    audit("project.queue", pid)
+    log(f"project queued: {pid} (no lane answered)")
+    return pending_shape(pid, pend[pid])
+
+
+def pending_project_drop(pid: str) -> bool:
+    with PENDING_LOCK:
+        pend = STORE.get("pending_projects")
+        if not isinstance(pend, dict) or pid not in pend:
+            return False
+        pend.pop(pid, None)
+        STORE["pending_projects"] = pend
+    store_save(True)
+    audit("project.queue.drop", pid)
+    return True
+
+
+def pending_flush() -> dict:
+    """Apply queued creates to a node that is finally answering."""
+    pend = STORE.get("pending_projects")
+    if not isinstance(pend, dict) or not pend or not PROJECTS:
+        return {"flushed": 0, "left": len(pend or {})}
+    up = False
+    try:
+        if node_poll_online():
+            up = True
+        else:
+            code, _ = node_forward("/health", timeout=6)
+            up = code == 200
+    except Exception:
+        up = False
+    if not up:
+        return {"flushed": 0, "left": len(pend), "reason": "node offline"}
+    try:
+        live = PROJECTS.list()
+    except Exception as e:
+        return {"flushed": 0, "left": len(pend), "reason": str(e)[:120]}
+    names = {str(p.get("name") or "").strip().lower(): p for p in live}
+    ids = {str(p.get("id") or "") for p in live}
+    done = []
+    for pid, row in list(pend.items()):
+        payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        try:
+            if pid in ids:
+                done.append((pid, "already present"))
+                continue
+            same = names.get(str(payload.get("name") or "").strip().lower())
+            if same:
+                done.append((pid, "same name already present as " + str(same.get("id"))))
+                continue
+            PROJECTS.create(payload)
+            done.append((pid, "created"))
+            log(f"project queued → created: {pid}")
+        except Exception as e:
+            msg = str(e)
+            if any(w in msg.lower() for w in _OFFLINE_WORDS):
+                break
+            done.append((pid, "dropped: " + msg[:160]))
+            log(f"project queued → dropped {pid}: {msg[:160]}", "WARN")
+    if done:
+        with PENDING_LOCK:
+            cur = STORE.get("pending_projects")
+            if not isinstance(cur, dict):
+                cur = {}
+            for pid, _why in done:
+                cur.pop(pid, None)
+            STORE["pending_projects"] = cur
+        store_save(True)
+    return {"flushed": len(done), "left": len(STORE.get("pending_projects") or {}),
+            "detail": done}
 
 
 # ---------------------------------------------------------------- keys
@@ -7402,9 +7561,8 @@ class Handler(BaseHTTPRequestHandler):
         return lanes_state(ttl=0)
 
     def _project(self, pid: str):
-        if not PROJECTS:
-            return None
-        return PROJECTS.get(pid)
+        rec = PROJECTS.get(pid) if PROJECTS else None
+        return rec or pending_project_get(pid)
 
     def do_HEAD(self):
         # Uptime monitors and curl -I use HEAD. BaseHTTPRequestHandler answers
@@ -8976,12 +9134,24 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200 if code in (200, 201) else 502, data)
 
         if path == "/api/v1/projects":
-            if not PROJECTS:
-                return self._json(503, {"error": "project manager offline"})
             try:
+                if not PROJECTS:
+                    raise ValueError("project manager offline")
                 return self._json(201, {"project": PROJECTS.create(body)})
-            except ValueError as e:
-                return self._json(400, {"error": str(e)})
+            except Exception as e:
+                msg = str(e)
+                offline = (isinstance(e, nodeview.NodeOffline)
+                           or any(w in msg.lower() for w in _OFFLINE_WORDS))
+                if not offline:
+                    return self._json(400, {"error": msg})
+                try:
+                    rec = pending_project_add(body)
+                except ValueError as bad:
+                    return self._json(400, {"error": str(bad)})
+                return self._json(202, {"project": rec, "pending": True,
+                                        "reason": msg,
+                                        "hint": "queued; it will be created when a "
+                                                "notebook session checks in"})
 
         if path == "/api/v1/keys":
             return self._json(201, mint_key(str(body.get("label", "")),
@@ -9263,6 +9433,9 @@ class Handler(BaseHTTPRequestHandler):
             parts = [x for x in path.split("/") if x][3:]
             pid = parts[0] if parts else ""
             tail = parts[1:]
+            if not tail and pending_project_get(pid):
+                return self._json(200, {"removed": pending_project_drop(pid),
+                                        "pending": True})
             if PROJECTS and self._project(pid):
                 if tail and tail[0] == "keys" and len(tail) > 1:
                     return self._json(200, {"revoked": PROJECTS.revoke_key(pid, tail[1])})
@@ -9364,6 +9537,10 @@ def session_tick() -> dict:
     """One A/B reconciliation pass. The lease holder is the only caller."""
     if not is_leader():
         return {"ok": True, "skipped": "not leader"}
+    try:
+        pending_flush()
+    except Exception as e:
+        log(f"pending project flush: {e}", "WARN")
     st = session_ab()
     if not st.get("effective"):
         # Drop a request that cannot be honoured, so enabling the standby

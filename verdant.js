@@ -443,7 +443,10 @@ function renderProjects() {
     tb.innerHTML = rows.map((p) => {
       const status = p.status || 'UNKNOWN';
       const updated = (p.last_build && p.last_build.at) ? stamp(p.last_build.at) : (p.created ? stamp(p.created) : '—');
-      const actions = p.managed
+      const actions = p.pending
+        ? '<div class="tableactions"><span class="hint" style="align-self:center">waiting for runtime</span>' +
+          '<button class="btn xs danger" onclick="removePendingProject(\'' + esc(p.id) + '\')">Remove</button></div>'
+        : p.managed
         ? '<div class="tableactions"><button class="btn xs" onclick="editProject(\'' + esc(p.id) + '\')">Configure</button>' +
           '<button class="btn xs" onclick="projectAction(\'' + esc(p.id) + '\',\'' + (String(status).toUpperCase() === 'RUNNING' ? 'stop' : 'start') + '\')">' + (String(status).toUpperCase() === 'RUNNING' ? 'Stop' : 'Start') + '</button>' +
           '<button class="btn xs" onclick="selectProject(\'' + esc(p.id) + '\')">Open</button></div>'
@@ -473,12 +476,16 @@ async function createProject(e) {
   const entry = String(($('new-project-entry') || {}).value || 'main.py').trim() || 'main.py';
   const command = String(($('new-project-command') || {}).value || '').trim();
   try {
-    await api('/api/v1/projects', {
+    const res = await api('/api/v1/projects', {
       method: 'POST',
       body: JSON.stringify({ name, runtime, entry, start_cmd: command, autostart: false }),
     });
     closeModal('project-modal');
-    toast('Project created · STOPPED. Press Start when ready.');
+    if (res && res.pending) {
+      toast('Project queued · no notebook session is answering yet. It will be created automatically when Session A checks in.', 'warning');
+    } else {
+      toast('Project created · STOPPED. Press Start when ready.');
+    }
     await refreshCore();
     go('projects');
   } catch (err) {
@@ -488,6 +495,18 @@ async function createProject(e) {
     } else {
       toast('Create failed: ' + msg, 'error');
     }
+  }
+}
+
+async function removePendingProject(id) {
+  if (!confirm('Remove this queued project request? Nothing exists on the node yet.')) return;
+  try {
+    await api('/api/v1/projects/' + encodeURIComponent(id), { method: 'DELETE' });
+    toast('Queued project removed.');
+    await refreshCore();
+    go('projects');
+  } catch (err) {
+    toast('Remove failed: ' + err.message, 'error');
   }
 }
 
