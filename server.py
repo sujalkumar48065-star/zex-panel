@@ -2335,6 +2335,24 @@ def project_list() -> list:
                 _PROJECT_CACHE_SAVE["at"] = now
                 store_save()
         else:
+            # First boot after this cache existed, or a cache that was never
+            # written: the node's own durable store in the state repo still
+            # has the project records. Read it once instead of showing an
+            # offline panel with none of the operator's projects.
+            if not (cache.get("rows") or []) and now - _PROJECT_CACHE_SAVE.get("gh_at", 0) > 300:
+                _PROJECT_CACHE_SAVE["gh_at"] = now
+                _sha, text = gh_file("data/node-store.json")
+                if text:
+                    try:
+                        saved = json.loads(text).get("projects") or []
+                    except Exception:
+                        saved = []
+                    saved = [r for r in saved if isinstance(r, dict)]
+                    if saved:
+                        cache = {"at": int(now), "rows": saved}
+                        with STORE_LOCK:
+                            STORE["project_cache"] = cache
+                        store_save()
             rows = [dict(r, stale=True) for r in (cache.get("rows") or [])]
         for p in rows:
             p["type"] = p["runtime"].capitalize()
@@ -9603,9 +9621,16 @@ def watchdog_loop():
                 # session needs no silence. The save is what queues Kaggle's
                 # own cancel — that is the mechanism, not a call we make.
                 zombie = up == "RUNNING" and stale_s > 1200
-                due = (dead and stale_s > 240) or zombie
+                # A queued run is a real run: Kaggle has it, the scheduler is
+                # simply busy. Re-pushing sooner would cancel it and lose the
+                # queue position, so give it three hours before declaring the
+                # queue stuck. Short retries here are worse than waiting.
+                queued = up in ("QUEUED", "PENDING", "NONE", "")
+                stuck_queue = queued and stale_s > 3 * 3600 and settle > 3 * 3600
+                due = (dead and stale_s > 240) or zombie or stuck_queue
                 if due:
-                    log(f"watchdog: node quiet {int(stale_s)}s, state {state} — "
+                    why = "queued too long" if stuck_queue else "node quiet"
+                    log(f"watchdog: {why} {int(stale_s)}s, state {state} — "
                         f"pushing {ref}{' (forced)' if zombie else ''}", "WARN")
                     code, res = kaggle_push(ref, force=zombie)
                     if code != 200 or not (res or {}).get("versionNumber"):
