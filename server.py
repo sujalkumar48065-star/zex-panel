@@ -7577,8 +7577,23 @@ class Handler(BaseHTTPRequestHandler):
         return lanes_state(ttl=0)
 
     def _project(self, pid: str):
-        rec = PROJECTS.get(pid) if PROJECTS else None
-        return rec or pending_project_get(pid)
+        rec = None
+        if PROJECTS:
+            try:
+                rec = PROJECTS.get(pid)
+            except Exception:
+                rec = None
+        if rec:
+            return rec
+        pend = pending_project_get(pid)
+        if pend:
+            return pend
+        # While the node is away, the last known record is still readable.
+        # The row is marked stale by project_list(), so the UI can say so.
+        for row in project_list():
+            if str(row.get("id")) == pid and row.get("stale"):
+                return row
+        return None
 
     def do_HEAD(self):
         # Uptime monitors and curl -I use HEAD. BaseHTTPRequestHandler answers
