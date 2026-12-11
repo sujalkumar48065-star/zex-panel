@@ -135,7 +135,7 @@
     <div class="field" style="margin-top:12px"><label>Retry limit</label><input id="ab-retry-limit" type="number" min="1" max="10"></div>
     <button class="btn soft" style="margin-top:13px;width:100%" onclick="saveAB()">Save A/B settings</button>
     <p class="hint" style="margin:11px 0 0">A handover is armed, not immediate: the standby is pushed only after the active slot is confirmed gone, because saving a notebook cancels the account's current run.</p></div>
-   <div class="card" id="session-matrix-card"><div class="cardhead"><div><h3>Session matrix</h3><p>Kaggle state and node reachability side by side</p></div><span class="tag gray" id="matrix-badge">—</span></div><div class="tablebox"><table><thead><tr><th>Metric</th><th>Session A</th><th>Session B</th></tr></thead><tbody id="session-matrix"><tr><td colspan="3" class="hint">Reading the session ledger…</td></tr></tbody></table></div></div>
+   <div class="card" id="session-matrix-card"><div class="cardhead"><div><h3>Session matrix</h3><p>Kaggle state, node check-in and the active slot side by side</p></div><div class="actions"><span class="tag gray" id="matrix-badge">—</span><button class="btn xs" onclick="verifySessionSwitch()">Check switch now</button></div></div><div class="tablebox"><table><thead><tr><th>Metric</th><th>Session A</th><th>Session B</th></tr></thead><tbody id="session-matrix"><tr><td colspan="3" class="hint">Reading the session ledger…</td></tr></tbody></table></div><div class="cardbody" style="padding-top:10px"><div class="hint" id="session-verify">A check asks the node which notebook slot it belongs to, then compares that with the active slot in the ledger. It never pushes a notebook.</div></div></div>
    <div class="card pad"><h3 style="font-size:12px;margin:0 0 12px">Before switching sessions</h3><div class="event"><i class="eventdot"></i><div><b>Backup runtime responds</b><small>Confirm the target session is reachable.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Files and dependencies ready</b><small>Verify the current project version is available.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Bot health check passes</b><small>Confirm the new process is responding.</small></div></div><div class="event"><i class="eventdot"></i><div><b>Retire old runtime</b><small>Only after the new runtime is confirmed healthy.</small></div></div></div>
   </div>
  </div>
@@ -161,11 +161,11 @@
  <div class="grid cols">
   <div class="card pad"><h3 style="font-size:12px;margin:0 0 14px">Execution settings</h3><div class="formgrid">
    <div class="field"><label>Project</label><select id="command-project" onchange="loadProjectCommand()"><option value="">Reading projects…</option></select></div>
-   <div class="field"><label>Target session</label><select id="command-session"><option>Session A</option><option>Session B</option></select></div>
+   <div class="field"><label>Target session</label><input id="command-session" value="Active session" readonly title="Commands run on the active notebook slot."></div>
    <div class="field full"><label>Run command</label><input id="command-input" value="" spellcheck="false"><span class="hint">Examples: python main.py · python bot.py · node index.js</span></div>
    <div class="field"><label>Entry file</label><input id="entry-input" value="main.py"></div>
    <div class="field"><label>Working directory</label><input id="working-input" value="" readonly title="The working directory is the project folder on the node."></div>
-   <div class="field full"><label>Restart behavior</label><select><option>Do not restart automatically</option><option>Restart once after failure</option><option>Backend-managed recovery</option></select></div>
+   <div class="field full"><label>Restart behavior</label><select disabled title="Supervisor recovery is configured on the Automation page."><option>Supervisor-managed recovery</option></select></div>
   </div>
   <div class="notice">Review the project, session and command first. Saving configuration does not launch the bot.</div>
   <div class="actions"><button class="btn primary" onclick="runAction('start')">▶ Start bot</button><button class="btn danger" onclick="runAction('stop')">■ Stop bot</button><button class="btn" onclick="saveCommand()">Save command</button></div><div class="code" id="command-output" style="margin-top:12px;max-height:230px">Ready. Commands run on the node host, not inside project stdin.</div>
@@ -216,9 +216,24 @@
 </section>
 
 <section class="page" id="page-logs">
- <div class="head"><div><div class="kicker">Observability</div><h1>Logs & events</h1><p>Track bot output, runtime events, automation decisions and errors.</p></div><div class="actions"><button class="btn" onclick="exportLogs()">↓ Export CSV</button><button class="btn" id="logs-refresh" onclick="refreshLogs(true)">↻ Refresh</button></div></div>
- <div class="card"><div class="cardhead"><div><h3>Event history</h3><p>Live panel log · newest last</p></div><div class="tabs" id="log-tabs"><button class="active" data-filter="all">All</button><button data-filter="runtime">Runtime</button><button data-filter="automation">Automation</button><button data-filter="error">Errors</button></div></div><div class="tablebox" data-count="log"><span class="hint" id="log-count" style="padding:6px 10px;display:inline-block">—</span></div><div class="tablebox"><table><thead><tr><th>Time</th><th>Level</th><th>Source</th><th>Event</th></tr></thead><tbody id="log-rows"></tbody></table></div></div>
- <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Bot console</h3><p>Standard output and error stream</p></div><button class="btn xs" onclick="document.getElementById('console').textContent='Console view cleared.'">Clear view</button></div><div class="cardbody"><div class="code" id="console">Reading live log…</div></div></div>
+ <div class="head"><div><div class="kicker">Observability</div><h1>Logs & events</h1><p>Live runtime output, install/dependency output and panel events in one place.</p></div><div class="actions"><button class="btn" onclick="exportLogs()">↓ Export CSV</button><button class="btn" id="logs-refresh" onclick="refreshLogs(true)">↻ Refresh now</button></div></div>
+ <div class="card">
+  <div class="cardhead"><div><h3>Live console</h3><p id="console-meta">Panel events, or a project's full runtime.log.</p></div><div class="actions" style="align-items:center"><span class="tag gray" id="console-badge">—</span><select id="console-source" onchange="setConsoleSource(this.value)" style="padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:10px;max-width:230px"><option value="panel">Panel events</option></select></div></div>
+  <div class="cardbody" style="padding-bottom:8px">
+   <div class="actions" style="flex-wrap:wrap;margin-bottom:10px;align-items:center">
+    <button class="btn xs" id="console-pause" onclick="toggleConsolePause()">⏸ Pause</button>
+    <button class="btn xs" id="console-follow" onclick="toggleConsoleFollow()">⇩ Follow tail</button>
+    <button class="btn xs" onclick="copyConsole()">⧉ Copy</button>
+    <button class="btn xs" onclick="clearConsoleView()">⌫ Clear view</button>
+    <button class="btn xs" onclick="downloadConsole()">↓ Download .log</button>
+    <input id="console-filter" placeholder="Filter lines…" oninput="renderConsole()" style="padding:6px 9px;border:1px solid var(--line);border-radius:8px;font-size:10px;max-width:190px">
+    <span class="hint" id="console-count">—</span>
+   </div>
+   <div class="code" id="console" role="log" aria-live="polite" style="min-height:270px;max-height:470px;overflow:auto;white-space:pre-wrap">Reading live console…</div>
+   <div class="hint" id="console-note" style="margin-top:9px">A runtime console shows the project's runtime.log, so pip/npm install output is included. Clear only clears this view; the file on the node is untouched.</div>
+  </div>
+ </div>
+ <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Event history</h3><p>Panel decisions · newest last</p></div><div class="tabs" id="log-tabs"><button class="active" data-filter="all">All</button><button data-filter="runtime">Runtime</button><button data-filter="automation">Automation</button><button data-filter="error">Errors</button></div></div><div class="tablebox" data-count="log"><span class="hint" id="log-count" style="padding:6px 10px;display:inline-block">—</span></div><div class="tablebox"><table><thead><tr><th>Time</th><th>Level</th><th>Source</th><th>Event</th></tr></thead><tbody id="log-rows"></tbody></table></div></div>
 </section>
 
 <section class="page" id="page-bots">
@@ -230,7 +245,7 @@
   <div class="card stat"><div class="statlabel">RESTARTS 1H <span class="staticon">!</span></div><div class="statvalue" id="bot-stat-restarts">—</div><div class="statnote">loop guard at 8</div></div>
  </div>
  <div class="card"><div class="cardhead"><div><h3>Supervised bots</h3><p id="bot-summary">Reading the project supervisor…</p></div><span class="tag gray" id="bot-badge">—</span></div><div class="tablebox"><table><thead><tr><th>Bot</th><th>Runtime</th><th>Status</th><th>PID</th><th>Uptime</th><th>Autorestart</th><th>Actions</th></tr></thead><tbody id="bot-rows"><tr><td colspan="7" class="hint">Reading bots…</td></tr></tbody></table></div></div>
- <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Bot console</h3><p id="bot-console-title">Choose Logs on a bot to read its output.</p></div></div><div class="cardbody"><div class="code" id="bot-console">No log selected.</div></div></div>
+ <div class="card" style="margin-top:15px"><div class="cardhead"><div><h3>Bot console</h3><p id="bot-console-title">Choose Logs on a bot to read its output.</p></div><div class="actions"><span class="tag gray" id="bot-console-badge">—</span><button class="btn xs" onclick="toggleBotConsolePause()">⏸ Pause</button><button class="btn xs" onclick="copyBotConsole()">⧉ Copy</button><button class="btn xs" onclick="clearBotConsole()">⌫ Clear view</button><button class="btn xs" onclick="refreshBotConsoleNow()">↻ Refresh</button></div></div><div class="cardbody"><div class="code" id="bot-console" style="min-height:220px;max-height:420px;overflow:auto;white-space:pre-wrap">No log selected.</div><div class="hint" id="bot-console-note" style="margin-top:9px"></div></div></div>
 </section>
 
 <section class="page" id="page-ai">
@@ -357,12 +372,12 @@ GET    /api/logs</div></div>
 <form id="project-form" onsubmit="createProject(event)"><div class="formgrid">
  <div class="field full"><label>Project name *</label><input id="new-project-name" required placeholder="e.g. telegram-main-bot"></div>
  <div class="field"><label>Project type</label><select id="new-project-type"><option>Python bot</option><option>Node.js bot</option><option>Other</option></select></div>
- <div class="field"><label>Default session</label><select id="new-project-session"><option>Session A</option><option>Session B</option></select></div>
+ <div class="field"><label>Default session</label><input id="new-project-session" value="Active session" readonly title="Projects always run on the active notebook slot. Switch slots on the Sessions page."></div>
  <div class="field full"><label>Entry file</label><input id="new-project-entry" placeholder="main.py"></div>
  <div class="field full"><label>Run command</label><input id="new-project-command" placeholder="python main.py"></div>
 </div><div class="notice">Project creation only saves configuration. The project will remain <b>Stopped</b> until you explicitly start it.</div><div class="actions" style="justify-content:flex-end"><button type="button" class="btn" onclick="closeModal('project-modal')">Cancel</button><button class="btn primary" type="submit">Create project</button></div></form></div></div>
 
-<div class="modal" id="edit-modal" onclick="if(event.target===this)closeModal('edit-modal')"><div class="modalbox"><div class="modalhead"><div><div class="kicker">Project configuration</div><h2>Edit project</h2></div><button class="roundbtn" onclick="closeModal('edit-modal')">✕</button></div><form id="edit-form" onsubmit="saveProjectEdit(event)"><input type="hidden" id="edit-old-name"><div class="formgrid"><div class="field full"><label>Project name</label><input id="edit-name" required></div><div class="field"><label>Entry file</label><input id="edit-entry"></div><div class="field"><label>Session</label><select id="edit-session"><option>Session A</option><option>Session B</option></select></div><div class="field full"><label>Run command</label><input id="edit-command"></div></div><div class="actions" style="justify-content:flex-end;margin-top:17px"><button type="button" class="btn" onclick="closeModal('edit-modal')">Cancel</button><button type="submit" class="btn primary">Save project</button></div></form></div></div>
+<div class="modal" id="edit-modal" onclick="if(event.target===this)closeModal('edit-modal')"><div class="modalbox"><div class="modalhead"><div><div class="kicker">Project configuration</div><h2>Edit project</h2></div><button class="roundbtn" onclick="closeModal('edit-modal')">✕</button></div><form id="edit-form" onsubmit="saveProjectEdit(event)"><input type="hidden" id="edit-old-name"><div class="formgrid"><div class="field full"><label>Project name</label><input id="edit-name" required></div><div class="field"><label>Entry file</label><input id="edit-entry"></div><div class="field"><label>Session</label><input id="edit-session" value="Active session" readonly title="The project follows the active notebook slot."></div><div class="field full"><label>Run command</label><input id="edit-command"></div></div><div class="actions" style="justify-content:flex-end;margin-top:17px"><button type="button" class="btn" onclick="closeModal('edit-modal')">Cancel</button><button type="submit" class="btn primary">Save project</button></div></form></div></div>
 
 <script src="/verdant.js"></script>
 </body>

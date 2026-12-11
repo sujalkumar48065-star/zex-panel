@@ -1081,11 +1081,21 @@ def bot_rows() -> list[dict]:
         exits = getattr(PROJECTS, "exits", {}) or {}
         crashes = getattr(PROJECTS, "crashes", {}) or {}
         recent = [t for t in crashes.get(pid, []) if time.time() - t < 3600]
+        status = rec.get("status") or ("RUNNING" if alive else "STOPPED")
+        reachable = True
+        last_seen = int(NODE.get("last_seen") or NODE.get("at") or 0)
+        if rec.get("runtime") == "external" and pid == "kaggle-node":
+            # A Kaggle notebook is not "running" because a static row says so.
+            # It is running only while its node keeps checking in.
+            reachable = bool(last_seen and time.time() - last_seen < 1200)
+            status = "RUNNING" if reachable else "STALE"
         out.append({
             "id": pid,
             "name": rec.get("name") or pid,
             "runtime": rec.get("runtime", "python"),
-            "status": rec.get("status") or ("RUNNING" if alive else "STOPPED"),
+            "status": status,
+            "reachable": reachable,
+            "last_seen": last_seen,
             "pid": proc.pid if proc else (rec.get("pid") or rec.get("os_pid")),
             "port": rec.get("port"),
             "uptime_s": rec.get("uptime_s", 0),
@@ -2060,7 +2070,35 @@ def session_ab_summary() -> dict:
         started = int(now) - int(_SESSION_ENRICH["uptime"])
         row["started"] = started
         row["stop_at"] = started + int(st.get("session_max_s") or 43200)
-    return sessions.summary(st)
+    out = sessions.summary(st)
+    # Which slot is actually checking in? The ledger says which slot *should*
+    # be active; the node's own check-in says which notebook is really alive.
+    # The switch is only confirmed when those two agree.
+    sessions_map = NODE.get("_sessions") or {}
+    rows = []
+    for item in sessions_map.values():
+        if not isinstance(item, dict):
+            continue
+        rows.append({
+            "ref": str(item.get("ref") or ""),
+            "role": str(item.get("role") or ""),
+            "host": str(item.get("host") or ""),
+            "at": int(item.get("at") or 0),
+            "started": int(item.get("started") or 0),
+            "url": str(item.get("url") or ""),
+        })
+    rows.sort(key=lambda r: r.get("at") or 0, reverse=True)
+    current = sessions_map.get(NODE.get("url") or "") or {}
+    active_name = out.get("active") or "a"
+    active_ref = str(((out.get("slots") or {}).get(active_name) or {}).get("ref") or "")
+    node_ref = str(current.get("ref") or "")
+    out["node_sessions"] = rows[:8]
+    out["node_ref"] = node_ref
+    out["node_role"] = str(current.get("role") or "")
+    out["active_ref"] = active_ref
+    out["node_match"] = bool(node_ref and active_ref and node_ref == active_ref)
+    out["node_last_at"] = int(NODE.get("last_seen") or NODE.get("at") or 0)
+    return out
 
 
 def session_ab_slot(ref: str) -> str:
@@ -3247,6 +3285,7 @@ ENDPOINTS_SPEC = [
     ("GET", "/api/v1/runtime/sessions", "session", "A/B session ledger, roles and remaining time"),
     ("POST", "/api/v1/runtime/sessions/action", "session", "rotate, stop, enable or disable A/B"),
     ("POST", "/api/v1/runtime/sessions/settings", "session", "handover window, retry budget, standby ref"),
+    ("POST", "/api/v1/runtime/sessions/verify", "session", "compare the node's check-in with the active slot"),
     ("POST", "/api/v1/kaggle/push", "session", "push a fresh version"),
     ("POST", "/api/v1/kaggle/cool", "session", "block kaggle pushes during a throttle window"),
     ("GET", "/api/v1/actions", "session", "AI lane runs on GitHub Actions"),
@@ -4173,6 +4212,12 @@ def node_health_enrich(code, data):
     data.setdefault("oversize", [])
     data["uptime"] = data.get("uptime") or data.get("uptime_s") or 0
     return code, data
+
+
+def node_fresh(within: int = 1200) -> bool:
+    """Did the node answer recently enough for its data to be called live?"""
+    at = int(NODE.get("answered_at") or NODE.get("last_seen") or 0)
+    return bool(at and time.time() - at < within)
 
 
 def node_forward(rest: str, method: str = "GET", body=None, timeout: int = 180,
@@ -7884,7 +7929,14 @@ class Handler(BaseHTTPRequestHandler):
                 "settings": settings_public(),
             })
         if path == "/api/v1/logs":
-            return self._json(200, {"logs": list(LOGS)[-500:]})
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            n = max(1, min(4000, int((q.get("n") or ["500"])[0] or 500)))
+            since = int((q.get("since") or ["0"])[0] or 0)
+            with LOGS_LOCK:
+                rows = list(LOGS)
+            if since:
+                rows = [e for e in rows if int(e.get("t") or 0) >= since]
+            return self._json(200, {"logs": rows[-n:], "held": len(LOGS)})
         if path == "/api/v1/sessions":
             return self._json(200, {"sessions": session_rows(self._session_token()),
                                     "ttl_s": SESSION_TTL})
@@ -7913,12 +7965,22 @@ class Handler(BaseHTTPRequestHandler):
             if tail[0] == "logs" and len(tail) > 1 and tail[1] == "tail":
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 n = max(1, min(2000, int((q.get("n") or ["400"])[0] or 400)))
+                online = (not NODE_REMOTE) or node_fresh()
                 if hasattr(PROJECTS, "logtail"):
-                    return self._json(200, {"logs": PROJECTS.logtail(pid, n),
-                                            "project": pid, "source": "runtime.log"})
-                return self._json(200, {"logs": PROJECTS.logs(pid, n), "project": pid})
+                    return self._json(200, {
+                        "logs": PROJECTS.logtail(pid, n),
+                        "project": pid, "source": "runtime.log",
+                        "online": online,
+                        "note": "" if online else "node is offline; this is the last known tail"})
+                return self._json(200, {"logs": PROJECTS.logs(pid, n),
+                                        "project": pid, "source": "ring",
+                                        "online": online})
             if tail[0] == "logs":
-                return self._json(200, {"logs": PROJECTS.logs(pid, 300), "project": pid})
+                online = (not NODE_REMOTE) or node_fresh()
+                return self._json(200, {"logs": PROJECTS.logs(pid, 300),
+                                        "project": pid, "source": "ring",
+                                        "online": online,
+                                        "note": "" if online else "node is offline; ring may be empty"})
             if tail[0] == "files" and len(tail) == 1:
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 try:
@@ -7967,8 +8029,29 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {"error": "unknown bot"})
             if tail == "logs":
                 q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                n = min(800, max(1, int((q.get("n") or ["200"])[0] or 200)))
-                return self._json(200, {"id": pid, "logs": PROJECTS.logs(pid, n)})
+                n = min(2000, max(1, int((q.get("n") or ["200"])[0] or 200)))
+                if row.get("runtime") == "external":
+                    # No local process means no stdout ring. Return the panel
+                    # lines that mention this node, and say where stdout lives,
+                    # instead of an empty list that looks like "no output".
+                    with LOGS_LOCK:
+                        mine = [e for e in list(LOGS)
+                                if pid in str(e.get("msg") or "").lower()
+                                or (pid == "kaggle-node" and
+                                    "node" in str(e.get("msg") or "").lower())]
+                    return self._json(200, {
+                        "id": pid, "logs": mine[-n:],
+                        "source": "panel",
+                        "online": bool(row.get("reachable", True)),
+                        "note": ("External runtime: process stdout lives on %s, "
+                                 "not in the panel ring. These are the panel's "
+                                 "own node events." % ("Kaggle" if pid == "kaggle-node" else "Render")),
+                    })
+                return self._json(200, {
+                    "id": pid, "logs": PROJECTS.logs(pid, n),
+                    "source": "node",
+                    "online": (not NODE_REMOTE) or node_fresh(),
+                })
             return self._json(200, row)
 
         if path == "/api/v1/settings":
@@ -8187,6 +8270,13 @@ class Handler(BaseHTTPRequestHandler):
                 out = bot_action(pid, action, body)
             except Exception as e:
                 return self._json(500, {"error": str(e)})
+            # bot_action reports managed failures in-band. Returning 200 for
+            # those made every button look successful while nothing started.
+            if isinstance(out, dict) and (out.get("error") or out.get("ok") is False):
+                return self._json(409, {
+                    "error": out.get("error") or "bot action failed",
+                    "hint": out.get("hint") or "",
+                    "bot": bot_one(pid), "result": out})
             return self._json(200, {"ok": True, "bot": bot_one(pid), "result": out})
 
         if airoutes is not None and path.startswith(
@@ -8989,6 +9079,56 @@ class Handler(BaseHTTPRequestHandler):
             session_ab_save()
             return self._json(200, {"ok": True, "summary": session_ab_summary(),
                                     "ref_b": kaggle_ref_b()})
+
+        if path == "/api/v1/runtime/sessions/verify":
+            if not self._authed():
+                return self._json(401, {"error": "auth"})
+            summary = session_ab_summary()
+            started_at = time.time()
+            code, health = node_forward("/health", timeout=8)
+            ms = int((time.time() - started_at) * 1000)
+            node_ok = code == 200 and isinstance(health, dict)
+            active = summary.get("active") or "a"
+            active_ref = summary.get("active_ref") or ""
+            node_ref = summary.get("node_ref") or ""
+            match = bool(node_ref and active_ref and node_ref == active_ref)
+            if not node_ok:
+                verdict = "node-offline"
+                detail = (health or {}).get("error") if isinstance(health, dict) else ""
+                detail = detail or ("node answered %s" % code)
+            elif not active_ref:
+                verdict = "no-active-ref"
+                detail = "the active slot has no notebook ref"
+            elif not node_ref:
+                verdict = "node-silent"
+                detail = "the node answered but did not report which slot it belongs to (older agent)"
+            elif match:
+                verdict = "confirmed"
+                detail = "node checks in from the active slot"
+            else:
+                verdict = "mismatch"
+                detail = "node reports %s while the ledger says %s" % (node_ref, active_ref)
+            if node_ok:
+                try:
+                    audit("session.verify", "%s · %s" % (verdict, detail))
+                except Exception:
+                    pass
+            return self._json(200, {
+                "ok": verdict in ("confirmed", "node-silent"),
+                "verdict": verdict,
+                "detail": detail,
+                "active": active,
+                "active_ref": active_ref,
+                "node_ref": node_ref,
+                "match": match,
+                "code": code,
+                "ms": ms,
+                "checked_at": int(time.time()),
+                "summary": summary,
+                "health": ({k: health.get(k) for k in (
+                    "host", "root", "uptime_s", "project_count", "python")}
+                           if node_ok else {}),
+            })
 
         if path == "/api/v1/kaggle/push":
             want = str(body.get("ref") or "").strip()

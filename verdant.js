@@ -20,6 +20,13 @@ const S = {
   es: null,
   toastTimer: null,
   booted: false,
+  bots: [],
+  console: {
+    source: 'panel', raw: [], lines: [], skip: 0,
+    paused: false, follow: true, loading: false,
+    lastAt: 0, lastErr: '', meta: '',
+  },
+  botConsole: { id: '', raw: [], lines: [], paused: false, loading: false, note: '' },
 };
 
 const PAGES = {
@@ -165,7 +172,23 @@ async function refreshStorage() {
 async function api(path, opts) {
   const options = Object.assign({ credentials: 'same-origin' }, opts || {});
   options.headers = Object.assign({ 'Content-Type': 'application/json' }, (opts && opts.headers) || {});
-  const res = await fetch(path, options);
+  // A fetch without a timeout is why controls looked stuck: the button stayed
+  // disabled and the card kept saying "reading…" until the browser gave up.
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (ctrl && !options.signal) options.signal = ctrl.signal;
+  const limit = (opts && opts.timeout) || 25000;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), limit) : null;
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || e.code === 20)) {
+      throw new Error('no answer in ' + Math.round(limit / 1000) + 's — the node or panel did not respond');
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (res.status === 401 && path !== '/api/v1/auth/status') {
@@ -198,6 +221,37 @@ function closeMenu() {
 function openModal(id) { const m = $(id); if (m) m.classList.add('open'); }
 function closeModal(id) { const m = $(id); if (m) m.classList.remove('open'); }
 
+function clearPageError(name) {
+  const page = $('page-' + name);
+  if (!page) return;
+  page.querySelectorAll('.page-error').forEach((n) => n.remove());
+}
+
+function showPageError(name, err) {
+  const page = $('page-' + name);
+  if (!page) { toast((PAGES[name] || name) + ' failed: ' + err.message, 'error'); return; }
+  clearPageError(name);
+  const box = document.createElement('div');
+  box.className = 'notice page-error';
+  box.style.cssText = 'border-color:#f0dddd;background:#fffafa;color:#b64e4e;margin:0 0 14px';
+  box.innerHTML = '<b>' + esc(PAGES[name] || name) + ' could not load.</b> ' +
+    esc(err.message) + ' <span class="hint">· ' + esc(clock()) + '</span>' +
+    ' <button class="btn xs" style="margin-left:8px" onclick="retryPage(\'' + esc(name) + '\')">Retry</button>';
+  const head = page.querySelector('.head');
+  if (head && head.nextSibling) page.insertBefore(box, head.nextSibling);
+  else page.insertBefore(box, page.firstChild);
+  toast((PAGES[name] || name) + ': ' + err.message, 'error');
+}
+
+function retryPage(name) {
+  go(name, true);
+}
+
+function pageLoad(name, fn) {
+  clearPageError(name);
+  Promise.resolve().then(fn).catch((e) => showPageError(name, e));
+}
+
 function go(name, silent) {
   if (!PAGES[name]) name = 'dashboard';
   S.page = name;
@@ -211,20 +265,24 @@ function go(name, silent) {
   closeMenu();
   window.scrollTo({ top: 0, behavior: 'smooth' });
   if (name === 'projects') { renderProjects(); }
-  if (name === 'files') { renderProjectChooser(); renderFiles(); }
-  if (name === 'commands') { renderProjectChooser(); loadProjectCommand(); }
-  if (name === 'sessions') { refreshSessions().catch(() => {}); }
-  if (name === 'metrics') { refreshMetrics().catch(() => {}); }
-  if (name === 'automation') { refreshAutomation().catch(() => {}); }
-  if (name === 'logs') { refreshLogs(true).catch(() => {}); }
-  if (name === 'api') { refreshApi().catch(() => {}); }
-  if (name === 'settings') { refreshSettings().catch(() => {}); }
-  if (name === 'bots') { refreshBots().catch(() => {}); }
-  if (name === 'ai') { refreshAI().catch(() => {}); }
-  if (name === 'proxies') { refreshProxies().catch(() => {}); }
-  if (name === 'deployments') { refreshDeployments().catch(() => {}); }
-  if (name === 'terminal') { refreshTerm().catch(() => {}); }
-  if (name === 'audit') { refreshAudit().catch(() => {}); }
+  if (name === 'files') { renderProjectChooser(); pageLoad(name, renderFiles); }
+  if (name === 'commands') { renderProjectChooser(); pageLoad(name, loadProjectCommand); }
+  if (name === 'sessions') { pageLoad(name, refreshSessions); }
+  if (name === 'metrics') { pageLoad(name, refreshMetrics); }
+  if (name === 'automation') { pageLoad(name, refreshAutomation); }
+  if (name === 'logs') {
+    clearPageError(name);
+    refreshLogs(true).catch((e) => showPageError(name, e));
+    loadConsole(true).catch(() => {});
+  }
+  if (name === 'api') { pageLoad(name, refreshApi); }
+  if (name === 'settings') { pageLoad(name, refreshSettings); }
+  if (name === 'bots') { pageLoad(name, refreshBots); }
+  if (name === 'ai') { pageLoad(name, refreshAI); }
+  if (name === 'proxies') { pageLoad(name, refreshProxies); }
+  if (name === 'deployments') { pageLoad(name, refreshDeployments); }
+  if (name === 'terminal') { pageLoad(name, refreshTerm); }
+  if (name === 'audit') { pageLoad(name, refreshAudit); }
   if (name === 'dashboard') { renderDashboard(); }
 }
 
@@ -241,6 +299,7 @@ async function refreshCore() {
   S.projects = (st.projects || []).filter((p) => p && p.id);
   updateProjectCounts();
   syncProjectSelectors();
+  renderConsoleSources();
   renderDashboard();
   if (S.page === 'projects') renderProjects();
   if (S.page === 'files') renderProjectChooser();
@@ -455,10 +514,12 @@ function renderProjects() {
           '<button class="btn xs" onclick="projectAction(\'' + esc(p.id) + '\',\'' + (String(status).toUpperCase() === 'RUNNING' ? 'stop' : 'start') + '\')">' + (String(status).toUpperCase() === 'RUNNING' ? 'Stop' : 'Start') + '</button>' +
           '<button class="btn xs" onclick="selectProject(\'' + esc(p.id) + '\')">Open</button></div>'
         : '<span class="hint">external record</span>';
+      const active = S.ab && S.ab.active ? String(S.ab.active).toUpperCase() : 'A';
       return '<tr><td><b>' + esc(p.name || p.id) + '</b><br><span class="hint">' + esc(p.type || p.runtime || '') + '</span></td>' +
         '<td>' + esc(p.entry || p.start_cmd || '—') + '</td>' +
-        '<td>' + esc(p.region || '—') + '</td>' +
+        '<td>Session ' + esc(active) + '<div class="hint">active slot</div></td>' +
         '<td>' + (p.stale ? '<span class="tag amber" title="The node is not answering; this is the last known record.">cached</span> ' : '') + '<span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
+        '<td>' + esc(updated) + '</td>' +
         '<td>' + esc(updated) + '</td><td>' + actions + '</td></tr>';
     }).join('');
   }
@@ -850,6 +911,7 @@ function renderSessionMatrix(ab) {
   const sys = S.sys || {};
   const node = sys.node || {};
   const slots = ab.slots || {};
+  const hist = (ab.history || []);
   const cell = (name, kind) => {
     const row = slots[name] || {};
     if (!row.ref) return '<span class="hint">not configured</span>';
@@ -867,9 +929,14 @@ function renderSessionMatrix(ab) {
     if (kind === 'age') return row.started ? esc(fmtDur(row.age_s)) : '—';
     if (kind === 'remaining') return row.started ? esc(fmtDur(row.remaining_s)) : '—';
     if (kind === 'heartbeat') return esc(row.last_seen ? ago(row.last_seen) : 'never');
+    if (kind === 'role') {
+      const active = (ab.active || 'a') === name;
+      return '<span class="tag ' + (active ? 'green' : 'gray') + '">' + (active ? 'ACTIVE' : 'standby') + '</span>';
+    }
     return '—';
   };
   const rows = [
+    ['Ledger role', 'role'],
     ['Kaggle state', 'status'],
     ['Node reachability', 'node'],
     ['Notebook ref', 'ref'],
@@ -878,13 +945,76 @@ function renderSessionMatrix(ab) {
     ['Runtime remaining', 'remaining'],
     ['Last heartbeat', 'heartbeat'],
   ];
+  const nodeRef = ab.node_ref || '';
+  const activeRef = ab.active_ref || ((slots[ab.active || 'a'] || {}).ref || '');
+  const match = ab.node_match === true || (nodeRef && activeRef && nodeRef === activeRef);
+  const last = hist.length ? hist[hist.length - 1] : null;
+  const hand = ab.handover || null;
   body.innerHTML = rows.map(([label, kind]) =>
     '<tr><td>' + esc(label) + '</td><td>' + cell('a', kind) + '</td><td>' + cell('b', kind) + '</td></tr>'
-  ).join('') + '<tr><td>Node host</td><td colspan="2">' +
-    (node.online ? '<span class="tag green">' + esc(node.host || 'online') + '</span> · checked ' + esc(ago((Date.now() / 1000) - (node.age_s || 0))) : '<span class="tag amber">offline · ' + esc(node.age_s != null ? fmtDur(node.age_s) + ' ago' : 'never') + '</span>') +
+  ).join('') +
+    '<tr><td>Node reports</td><td colspan="2">' +
+      (nodeRef
+        ? '<code>' + esc(nodeRef) + '</code> <span class="tag ' + (match ? 'green' : 'amber') + '">' +
+          (match ? 'matches active slot' : 'does not match active slot') + '</span>'
+        : '<span class="tag gray">no slot reported</span> <span class="hint">older agent, or the node has not checked in</span>') +
+    '</td></tr>' +
+    '<tr><td>Active slot</td><td colspan="2">Session ' + esc(String(ab.active || 'a').toUpperCase()) +
+      (activeRef ? ' · <code>' + esc(activeRef) + '</code>' : ' · <span class="hint">no ref</span>') + '</td></tr>' +
+    '<tr><td>Last switch</td><td colspan="2">' +
+      (last
+        ? esc(stamp(last.at)) + ' · ' + esc(String(last.from || '?').toUpperCase()) + ' → ' + esc(String(last.to || '?').toUpperCase()) +
+          (last.reason ? ' · ' + esc(last.reason) : '')
+        : '<span class="hint">no completed switch in the ledger</span>') +
+    '</td></tr>' +
+    '<tr><td>Handover</td><td colspan="2">' +
+      (hand
+        ? '<span class="tag ' + (hand.phase === 'degraded' ? 'red' : 'amber') + '">' + esc(hand.phase || 'active') + '</span> ' +
+          esc(hand.from ? String(hand.from).toUpperCase() + ' → ' + String(hand.to || '').toUpperCase() : '') +
+          (hand.attempts ? ' · attempts ' + esc(hand.attempts) : '') +
+          (hand.error ? ' · ' + esc(hand.error) : '')
+        : '<span class="hint">idle</span>') +
+    '</td></tr>' +
+    '<tr><td>Node host</td><td colspan="2">' +
+      (node.online
+        ? '<span class="tag green">' + esc(node.host || 'online') + '</span> · checked ' + esc(ago((Date.now() / 1000) - (node.age_s || 0)))
+        : '<span class="tag amber">offline · ' + esc(node.age_s != null ? fmtDur(node.age_s) + ' ago' : 'never') + '</span>') +
     '</td></tr>';
   const badge = $('matrix-badge');
-  if (badge) setTag(badge, node.online ? 'node online' : 'node offline', node.online ? 'green' : 'amber');
+  if (badge) {
+    const label = nodeRef && activeRef ? (match ? 'switch confirmed' : 'slot mismatch') : (node.online ? 'node online' : 'node offline');
+    setTag(badge, label, match ? 'green' : (node.online ? 'amber' : 'amber'));
+  }
+}
+
+async function verifySessionSwitch() {
+  const box = $('session-verify');
+  if (box) box.textContent = 'Asking the node which slot it belongs to…';
+  try {
+    const r = await api('/api/v1/runtime/sessions/verify', {
+      method: 'POST', body: '{}', timeout: 15000,
+    });
+    if (r.summary) { S.ab = r.summary; renderSessions(); }
+    const labels = {
+      confirmed: ['green', 'switch confirmed'],
+      mismatch: ['amber', 'slot mismatch'],
+      'node-silent': ['amber', 'node did not report a slot'],
+      'node-offline': ['red', 'node offline'],
+      'no-active-ref': ['amber', 'no active notebook ref'],
+    };
+    const hit = labels[r.verdict] || ['gray', r.verdict || 'unknown'];
+    if (box) {
+      box.innerHTML = '<span class="tag ' + hit[0] + '">' + esc(hit[1]) + '</span> ' +
+        esc(r.detail || '') +
+        (r.ms != null ? ' · ' + esc(r.ms) + ' ms' : '') +
+        (r.health && r.health.host ? ' · host ' + esc(r.health.host) : '') +
+        (r.health && r.health.root ? ' · root ' + esc(r.health.root) : '');
+    }
+    toast('Switch check: ' + hit[1], r.ok ? 'success' : 'warning');
+  } catch (err) {
+    if (box) box.textContent = 'Switch check failed: ' + err.message;
+    toast('Switch check failed: ' + err.message, 'error');
+  }
 }
 
 async function openNotebook(name) {
@@ -964,7 +1094,13 @@ function sessionAction() { toast('Use Rotate now. Starting a second slot beside 
 /* ---------------------------------------------------------------- automation */
 
 async function refreshAutomation() {
-  const [ab] = await Promise.all([api('/api/v1/runtime/sessions'), api('/api/v1/state')]);
+  let ab;
+  try {
+    [ab] = await Promise.all([api('/api/v1/runtime/sessions'), api('/api/v1/state')]);
+  } catch (e) {
+    if ($('auto-status')) $('auto-status').innerHTML = '<div class="errbox">Session ledger unavailable: ' + esc(e.message) + '</div>';
+    throw e;
+  }
   S.ab = ab;
   S.state = S.state || null;
   if (!S.state) { try { S.state = await api('/api/v1/state'); } catch (e) {} }
@@ -1058,13 +1194,20 @@ function renderMetricCard(cardId, value, unit, note, pct) {
 }
 
 async function refreshMetrics() {
-  const [sys, met, node, uptime] = await Promise.all([
-    api('/api/v1/system'),
+  let sys = null, sysErr = '';
+  try { sys = await api('/api/v1/system'); }
+  catch (e) { sysErr = e.message; sys = S.sys || {}; }
+  const [met, node, uptime] = await Promise.all([
     api('/api/v1/metrics').catch(() => null),
     api('/api/v1/node/health').catch(() => null),
     api('/api/v1/uptime').catch(() => null),
   ]);
   S.sys = sys;
+  if ($('metric-notice')) {
+    $('metric-notice').innerHTML = sysErr
+      ? '<b style="color:#b64e4e">Panel metrics unavailable:</b> ' + esc(sysErr) + '. Values below are the last known sample.'
+      : 'Panel host numbers are measured directly. Node numbers are read from the node /health answer and labelled with their source.';
+  }
   renderMetricCards(sys, met);
   renderMetricAllocation(sys, met);
   renderMetricHealth(sys, node);
@@ -1248,10 +1391,10 @@ function renderProjectMetrics() {
 /* ---------------------------------------------------------------- logs */
 
 const LOG_TYPES = { all: () => true, runtime: (e) => !/handover|session|kaggle|watchdog|rotate/i.test(e.msg || ''), automation: (e) => /handover|session|kaggle|watchdog|rotate/i.test(e.msg || ''), error: (e) => /WARN|ERROR/i.test(e.level || '') };
+const CONSOLE_MAX = 6000;
 
 function logRow(e) {
   const level = String(e.level || 'INFO').toUpperCase();
-  const cls = level === 'ERROR' ? 'err' : level === 'WARN' ? 'warn' : '';
   return '<tr><td class="mono">' + clock(e.t) + '</td><td><span class="tag ' + (level === 'ERROR' ? 'red' : level === 'WARN' ? 'amber' : 'green') + '">' + esc(level) + '</span></td><td>' + esc(guide(e.msg)) + '</td><td>' + esc(e.msg || '') + '</td></tr>';
 }
 
@@ -1272,19 +1415,235 @@ function renderLogs() {
   if ($('log-count')) $('log-count').textContent = rows.length + ' lines';
   if (!rows.length) { tb.innerHTML = '<tr><td colspan="4" class="empty">No matching events.</td></tr>'; return; }
   tb.innerHTML = rows.map(logRow).join('');
-  const con = $('console');
-  if (con) {
-    con.textContent = rows.slice(-60).map((e) => '[' + clock(e.t) + '] ' + String(e.level || 'INFO').padEnd(5) + ' ' + (e.msg || '')).join('\n');
+}
+
+/* ---- live console: panel events or a project's real runtime.log ---------- */
+
+function consoleText(row) {
+  if (row == null) return '';
+  if (typeof row === 'string') return row;
+  if (row.msg != null) {
+    const t = row.t ? '[' + clock(row.t) + '] ' : '';
+    return t + String(row.level || 'INFO').toUpperCase().padEnd(5) + ' ' + String(row.msg);
   }
+  return String(row.line || row.text || '');
+}
+
+function renderConsoleSources() {
+  const sel = $('console-source');
+  if (!sel) return;
+  const cur = sel.value || S.console.source || 'panel';
+  const opts = ['<option value="panel">Panel events</option>'];
+  (S.projects || []).filter((p) => p.managed).forEach((p) => {
+    opts.push('<option value="project:' + esc(p.id) + '">Runtime · ' + esc(p.name || p.id) + '</option>');
+  });
+  (S.bots || []).filter((b) => b.runtime === 'external').forEach((b) => {
+    opts.push('<option value="bot:' + esc(b.id) + '">Bot · ' + esc(b.name || b.id) + '</option>');
+  });
+  sel.innerHTML = opts.join('');
+  if (!Array.from(sel.options).some((o) => o.value === cur)) {
+    S.console.source = 'panel';
+    sel.value = 'panel';
+  } else {
+    sel.value = cur;
+  }
+}
+
+function setConsoleSource(value) {
+  S.console.source = String(value || 'panel');
+  S.console.raw = [];
+  S.console.lines = [];
+  S.console.skip = 0;
+  S.console.lastErr = '';
+  if ($('console')) $('console').textContent = 'Reading ' + consoleLabel() + '…';
+  loadConsole(true).catch(() => {});
+}
+
+function consoleLabel() {
+  const src = String(S.console.source || 'panel');
+  if (src.indexOf('project:') === 0) {
+    const id = src.slice(8);
+    const p = (S.projects || []).find((x) => x.id === id);
+    return p ? (p.name || p.id) : id;
+  }
+  if (src.indexOf('bot:') === 0) return src.slice(4);
+  return 'panel events';
+}
+
+function showConsole(raw, meta) {
+  raw = (raw || []).map(consoleText).filter((x) => x !== '');
+  S.console.raw = raw;
+  // After "Clear view" the console shows only what arrived afterwards. If the
+  // file was rotated (fewer lines than at clear time) start again from the top.
+  if (S.console.skip > raw.length) S.console.skip = 0;
+  const visible = S.console.skip ? raw.slice(S.console.skip) : raw;
+  S.console.lines = visible.slice(-CONSOLE_MAX);
+  S.console.lastAt = Date.now();
+  S.console.meta = (meta && meta.note) || '';
+  if ($('console-meta')) $('console-meta').textContent = 'Reading ' + consoleLabel() + (meta && meta.source ? ' · ' + meta.source : '') + (meta && meta.online === false ? ' · node offline' : '');
+  if ($('console-note')) $('console-note').textContent = (meta && meta.note) || 'Clear only clears this view; the runtime.log on the node is unchanged.';
+  setTag($('console-badge'), meta && meta.online === false ? 'offline' : 'live', meta && meta.online === false ? 'amber' : 'green');
+  renderConsole();
+}
+
+function renderConsole() {
+  const box = $('console');
+  if (!box) return;
+  const filter = String(($('console-filter') || {}).value || '').toLowerCase();
+  let lines = S.console.lines || [];
+  if (filter) lines = lines.filter((l) => String(l).toLowerCase().indexOf(filter) >= 0);
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 24;
+  let text;
+  if (lines.length) {
+    text = lines.join('\n');
+  } else if (S.console.lastErr) {
+    text = '[console] ' + S.console.lastErr;
+  } else if (S.console.loading) {
+    text = 'Reading ' + consoleLabel() + '…';
+  } else {
+    text = S.console.skip
+      ? 'View cleared · waiting for new output from ' + consoleLabel() + '…'
+      : 'No output yet from ' + consoleLabel() + '. It appears here as soon as the process writes.';
+  }
+  if (S.console.skip && lines.length) {
+    text = '— view cleared · showing new output only —\n' + text;
+  }
+  box.textContent = text;
+  if (S.console.follow || atBottom || S.console.skip) {
+    box.scrollTop = box.scrollHeight;
+  }
+  if ($('console-count')) {
+    $('console-count').textContent = lines.length + ' shown · ' + (S.console.raw || []).length + ' in source' +
+      (S.console.lastAt ? ' · ' + clock(Math.floor(S.console.lastAt / 1000)) : '');
+  }
+  const pause = $('console-pause');
+  if (pause) pause.textContent = S.console.paused ? '▶ Resume' : '⏸ Pause';
+  const follow = $('console-follow');
+  if (follow) follow.textContent = S.console.follow ? '⇩ Following' : '⇩ Follow tail';
+}
+
+function consoleEndpoint() {
+  const src = String(S.console.source || 'panel');
+  if (src.indexOf('project:') === 0) {
+    const id = src.slice(8);
+    return { kind: 'project', id, url: '/api/v1/projects/' + encodeURIComponent(id) + '/logs/tail?n=2000' };
+  }
+  if (src.indexOf('bot:') === 0) {
+    const id = src.slice(4);
+    return { kind: 'bot', id, url: '/api/v1/bots/' + encodeURIComponent(id) + '/logs?n=2000' };
+  }
+  return { kind: 'panel', url: '/api/v1/logs?n=2000' };
+}
+
+async function loadConsole(force) {
+  if (S.console.paused && !force) return;
+  if (S.console.loading) return;
+  const ep = consoleEndpoint();
+  S.console.loading = true;
+  S.console.lastErr = '';
+  try {
+    if (ep.kind === 'panel') {
+      const d = await api(ep.url);
+      showConsole(d.logs || [], {
+        online: true,
+        source: 'panel ring · ' + (d.held || (d.logs || []).length) + ' held',
+        note: 'Panel events are this service\'s own log ring. For bot stdout and install output, choose a Runtime source above.',
+      });
+    } else {
+      const r = await api(ep.url);
+      let raw = r.logs || [];
+      let note = r.note || '';
+      let source = r.source || (ep.kind === 'bot' ? 'node' : 'runtime.log');
+      if (ep.kind === 'project' && !raw.length) {
+        const ring = await api('/api/v1/projects/' + encodeURIComponent(ep.id) + '/logs').catch(() => null);
+        if (ring && (ring.logs || []).length) {
+          raw = ring.logs;
+          source = 'node ring (runtime.log empty)';
+          note = 'runtime.log has no lines yet; showing the in-memory ring.';
+        }
+      }
+      showConsole(raw, {
+        online: r.online !== false,
+        source,
+        note: note || (r.online === false
+          ? 'The node is offline. This is the last known output, not a live stream.'
+          : 'Live from ' + (ep.kind === 'bot' ? 'the bot process' : 'the project runtime.log') + ' · refreshes every 2 seconds while this page is open.'),
+      });
+    }
+  } catch (err) {
+    S.console.lastErr = err.message;
+    setTag($('console-badge'), 'error', 'red');
+    renderConsole();
+    if ($('console-note')) $('console-note').textContent = 'Console could not load: ' + err.message;
+  } finally {
+    S.console.loading = false;
+    if (S.page === 'logs') renderConsole();
+  }
+}
+
+function toggleConsolePause() {
+  S.console.paused = !S.console.paused;
+  renderConsole();
+  if (!S.console.paused) loadConsole(true).catch(() => {});
+  toast(S.console.paused ? 'Console paused. The source keeps running.' : 'Console resumed.', S.console.paused ? 'warning' : 'success');
+}
+
+function toggleConsoleFollow() {
+  S.console.follow = !S.console.follow;
+  renderConsole();
+  toast(S.console.follow ? 'Following the newest line.' : 'Auto-scroll off. Scroll freely.', 'success');
+}
+
+function copyConsole() {
+  const text = (S.console.lines || []).join('\n');
+  if (!text) { toast('Nothing to copy yet.', 'warning'); return; }
+  const done = () => toast('Copied ' + S.console.lines.length + ' console lines.');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function clearConsoleView() {
+  S.console.skip = (S.console.raw || []).length;
+  S.console.lines = [];
+  S.console.lastErr = '';
+  renderConsole();
+  toast('Console view cleared. New output still arrives; the node file is untouched.', 'warning');
+}
+
+function downloadConsole() {
+  const text = (S.console.raw || []).join('\n');
+  if (!text) { toast('Nothing to download yet.', 'warning'); return; }
+  const name = 'console-' + consoleLabel().replace(/[^a-z0-9._-]+/gi, '-').toLowerCase() + '-' +
+    new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.log';
+  const blob = new Blob([text], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('Downloaded ' + name);
 }
 
 async function refreshLogs(force) {
   if (S.logPaused && !force) return;
   try {
-    const data = await api('/api/v1/logs');
-    S.logs = (data.logs || []).slice(-800);
+    const data = await api('/api/v1/logs?n=1000');
+    S.logs = (data.logs || []).slice(-1000);
     renderLogs();
-  } catch (e) {}
+    if ((S.console.source || 'panel') === 'panel') {
+      showConsole(S.logs, {
+        online: true,
+        source: 'panel ring · ' + (data.held || S.logs.length) + ' held',
+        note: 'Panel events are this service\'s own log ring. For bot stdout and install output, choose a Runtime source above.',
+      });
+    }
+  } catch (e) {
+    if ($('log-count')) $('log-count').textContent = 'panel log unavailable: ' + e.message;
+  }
+  if ((S.console.source || 'panel') !== 'panel') await loadConsole(force);
 }
 
 function connectLogs() {
@@ -1296,8 +1655,19 @@ function connectLogs() {
       try {
         const e = JSON.parse(ev.data);
         S.logs.push(e);
-        if (S.logs.length > 800) S.logs.splice(0, S.logs.length - 800);
-        if (S.page === 'logs') renderLogs();
+        if (S.logs.length > 1000) S.logs.splice(0, S.logs.length - 1000);
+        if (S.page === 'logs') {
+          renderLogs();
+          if ((S.console.source || 'panel') === 'panel') {
+            S.console.raw.push(consoleText(e));
+            if (S.console.raw.length > CONSOLE_MAX) S.console.raw.splice(0, S.console.raw.length - CONSOLE_MAX);
+            if (!S.console.skip) {
+              S.console.lines.push(consoleText(e));
+              if (S.console.lines.length > CONSOLE_MAX) S.console.lines.splice(0, S.console.lines.length - CONSOLE_MAX);
+            }
+            renderConsole();
+          }
+        }
       } catch (err) {}
     };
     S.es.onerror = () => {};
@@ -1320,7 +1690,7 @@ function exportLogs() {
 
 async function refreshApi() {
   const [sys, lanes, settings, health, keys, eps] = await Promise.all([
-    api('/api/v1/system').catch(() => null),
+    api('/api/v1/system'),
     api('/api/v1/lanes').catch(() => null),
     api('/api/v1/settings').catch(() => null),
     api('/api/v1/health').catch(() => null),
@@ -1507,7 +1877,7 @@ async function testApi() {
 
 async function refreshSettings() {
   const [sett, fa, dev, sys] = await Promise.all([
-    api('/api/v1/settings').catch(() => null),
+    api('/api/v1/settings'),
     api('/api/v1/2fa').catch(() => null),
     api('/api/v1/auth/devices').catch(() => null),
     api('/api/v1/system').catch(() => null),
@@ -1589,47 +1959,61 @@ async function revokeDevice(id) {
 
 async function refreshBots() {
   const d = await api('/api/v1/bots');
-  S.bots = (d.bots || []).filter((b) => b.runtime !== 'external');
+  S.bots = d.bots || [];
   renderBots();
+  renderConsoleSources();
 }
 
 function renderBots() {
   const bots = S.bots || [];
+  const managed = bots.filter((b) => b.runtime !== 'external');
   const running = bots.filter((b) => String(b.status).toUpperCase() === 'RUNNING');
-  const auto = bots.filter((b) => b.autorestart);
-  const restarts = bots.reduce((a, b) => a + (b.restarts_1h || 0), 0);
+  const auto = managed.filter((b) => b.autorestart);
+  const restarts = managed.reduce((a, b) => a + (b.restarts_1h || 0), 0);
   const set = (id, v) => { const el = $(id); if (el) el.textContent = v; };
   set('bot-stat-total', bots.length);
   set('bot-stat-running', running.length);
   set('bot-stat-auto', auto.length);
   set('bot-stat-restarts', restarts);
-  set('bot-summary', bots.length + ' supervised · ' + running.length + ' running · ' + auto.length + ' on autorestart');
+  set('bot-summary', bots.length + ' runtimes · ' + running.length + ' reporting live · ' + auto.length + ' on autorestart');
   setTag($('bot-badge'), running.length ? 'live' : 'idle', running.length ? 'green' : 'amber');
   const body = $('bot-rows');
   if (!body) return;
   if (!bots.length) {
-    body.innerHTML = '<tr><td colspan="7" class="empty">No supervised bots. Create a worker project and start it.</td></tr>';
+    body.innerHTML = '<tr><td colspan="7" class="empty">No runtimes. Create a worker project and start it.</td></tr>';
     return;
   }
   body.innerHTML = bots.map((b) => {
     const status = b.status || 'UNKNOWN';
-    return '<tr><td><b>' + esc(b.name || b.id) + '</b><div class="hint">' + esc(b.id) + '</div></td>' +
-      '<td>' + esc(b.runtime || 'worker') + '</td>' +
-      '<td><span class="tag ' + tagClass(status) + '">' + esc(status) + '</span></td>' +
-      '<td>' + esc(b.pid || '—') + '</td>' +
-      '<td>' + esc(b.uptime_s ? fmtDur(b.uptime_s) : '—') + '</td>' +
-      '<td><label class="toggle"><input type="checkbox" ' + (b.autorestart ? 'checked' : '') +
-        ' onchange="botAction(\'' + esc(b.id) + '\',\'autorestart\',this.checked)"><span></span></label></td>' +
-      '<td><div class="tableactions">' +
+    const external = b.runtime === 'external';
+    const reach = b.reachable !== false;
+    const actions = external
+      ? '<div class="tableactions">' +
+        '<button class="btn xs" onclick="botLogs(\'' + esc(b.id) + '\')">Logs</button>' +
+        (b.id === 'kaggle-node' ? '<a class="btn xs" href="https://www.kaggle.com/code/' + esc((S.state && S.state.settings && S.state.settings.kaggle_ref) || '') + '" target="_blank" rel="noopener">Open ↗</a>' : '') +
+        '</div>'
+      : '<div class="tableactions">' +
         '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'start\')">Start</button>' +
         '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'restart\')">Restart</button>' +
         '<button class="btn xs" onclick="botAction(\'' + esc(b.id) + '\',\'stop\')">Stop</button>' +
         '<button class="btn xs" onclick="botLogs(\'' + esc(b.id) + '\')">Logs</button>' +
-      '</div></td></tr>';
+        '</div>';
+    return '<tr><td><b>' + esc(b.name || b.id) + '</b><div class="hint">' + esc(b.id) + '</div></td>' +
+      '<td>' + esc(b.runtime || 'worker') + '</td>' +
+      '<td><span class="tag ' + (reach ? tagClass(status) : 'amber') + '">' + esc(status) + (reach ? '' : ' · silent') + '</span>' +
+        (!reach && b.last_seen ? '<div class="hint">last seen ' + esc(ago(b.last_seen)) + '</div>' : '') + '</td>' +
+      '<td>' + esc(b.pid || '—') + '</td>' +
+      '<td>' + esc(b.uptime_s ? fmtDur(b.uptime_s) : '—') + '</td>' +
+      '<td>' + (external
+        ? '<span class="hint">' + (b.id === 'kaggle-node' ? 'node-managed' : 'Render-managed') + '</span>'
+        : '<label class="toggle"><input type="checkbox" ' + (b.autorestart ? 'checked' : '') +
+          ' onchange="botAction(\'' + esc(b.id) + '\',\'autorestart\',this.checked)"><span></span></label>') + '</td>' +
+      '<td>' + actions + '</td></tr>';
   }).join('');
 }
 
 async function botAction(id, action, value) {
+  if (action === 'restart' && !confirm('Restart ' + id + ' now?')) return;
   try {
     await api('/api/v1/bots/' + encodeURIComponent(id) + '/action', {
       method: 'POST', body: JSON.stringify({ action, value }),
@@ -1637,22 +2021,84 @@ async function botAction(id, action, value) {
     toast('Bot ' + action + ' requested · ' + id);
     await refreshBots();
   } catch (err) {
-    toast('Bot action failed: ' + err.message, 'error');
+    toast('Bot ' + action + ' failed: ' + err.message, 'error');
   }
 }
 
+function botConsoleText(row) {
+  if (row == null) return '';
+  if (typeof row === 'string') return row;
+  if (row.msg != null) {
+    return (row.t ? '[' + clock(row.t) + '] ' : '') + String(row.level || 'INFO').toUpperCase().padEnd(5) + ' ' + String(row.msg);
+  }
+  return String(row.line || row.text || '');
+}
+
 async function botLogs(id) {
-  const title = $('bot-console-title');
+  S.botConsole.id = id;
+  S.botConsole.paused = false;
+  if ($('bot-console-title')) $('bot-console-title').textContent = 'Logs · ' + id;
+  if ($('bot-console-badge')) setTag($('bot-console-badge'), 'reading', 'gray');
+  await refreshBotConsole(true);
+}
+
+async function refreshBotConsole(force) {
+  const id = S.botConsole.id;
+  if (!id) return;
+  if (S.botConsole.paused && !force) return;
+  if (S.botConsole.loading) return;
+  S.botConsole.loading = true;
   const out = $('bot-console');
-  if (title) title.textContent = 'Logs · ' + id;
-  if (out) out.textContent = 'Reading logs…';
   try {
-    const r = await api('/api/v1/bots/' + encodeURIComponent(id) + '/logs?n=200');
-    if (out) out.textContent = (r.logs || []).map((l) => clock(l.t) + '  ' + String(l.level || '') + '  ' + l.msg).join('\n') || 'No lines yet.';
+    const r = await api('/api/v1/bots/' + encodeURIComponent(id) + '/logs?n=2000');
+    const raw = (r.logs || []).map(botConsoleText).filter(Boolean);
+    S.botConsole.raw = raw;
+    S.botConsole.note = r.note || '';
+    const lines = raw.slice(-CONSOLE_MAX);
+    if (out) {
+      out.textContent = lines.length ? lines.join('\n') : 'No lines yet from ' + id + '.';
+      out.scrollTop = out.scrollHeight;
+    }
+    if ($('bot-console-badge')) {
+      setTag($('bot-console-badge'), r.online === false ? 'offline' : (r.source || 'live'),
+        r.online === false ? 'amber' : 'green');
+    }
+    if ($('bot-console-note')) $('bot-console-note').textContent = (r.note || '') +
+      (r.online === false ? ' The node is silent; this is the last known output.' : '');
   } catch (err) {
     if (out) out.textContent = 'Logs failed: ' + err.message;
+    if ($('bot-console-badge')) setTag($('bot-console-badge'), 'error', 'red');
+  } finally {
+    S.botConsole.loading = false;
   }
 }
+
+function toggleBotConsolePause() {
+  S.botConsole.paused = !S.botConsole.paused;
+  toast(S.botConsole.paused ? 'Bot console paused.' : 'Bot console resumed.', 'success');
+  if (!S.botConsole.paused) refreshBotConsole(true).catch(() => {});
+}
+
+function copyBotConsole() {
+  const text = (S.botConsole.raw || []).slice(-CONSOLE_MAX).join('\n');
+  if (!text) { toast('No bot log to copy.', 'warning'); return; }
+  const done = () => toast('Copied ' + (S.botConsole.raw || []).length + ' log lines.');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+
+function clearBotConsole() {
+  if ($('bot-console')) $('bot-console').textContent = S.botConsole.id
+    ? 'View cleared · waiting for new output from ' + S.botConsole.id + '…'
+    : 'No log selected.';
+  S.botConsole.raw = [];
+  toast('Bot console cleared. The node file is untouched.', 'warning');
+}
+
+function refreshBotConsoleNow() { refreshBotConsole(true).catch(() => {}); }
 
 /* ---------------------------------------------------------------- ai */
 
@@ -1753,7 +2199,7 @@ async function aiAsk() {
 
 async function refreshProxies() {
   const [st, live] = await Promise.all([
-    api('/api/v1/proxies').catch(() => ({})),
+    api('/api/v1/proxies'),
     api('/api/v1/proxies/live?n=80').catch(() => ({ proxies: [] })),
   ]);
   S.proxies = st || {};
@@ -1852,7 +2298,10 @@ async function refreshTerm() {
     const cur = sessions.find((s) => s.session === sid) || sessions[0] || {};
     if ($('term-cwd')) $('term-cwd').value = cur.cwd || '/root';
     renderTermHistory(cur.history || []);
-  } catch (e) {}
+  } catch (e) {
+    if ($('term-history')) $('term-history').innerHTML = '<div class="errbox">Terminal history unavailable: ' + esc(e.message) + '</div>';
+    throw e;
+  }
 }
 
 function renderTermHistory(hist) {
@@ -1952,8 +2401,8 @@ async function boot() {
   if (PAGES[hash]) S.page = hash;
   go(S.page, true);
   await Promise.allSettled([
-    refreshCore(),
-    refreshSessions(),
+    refreshCore().catch((e) => showPageError('dashboard', e)),
+    refreshSessions().catch((e) => { if (S.page === 'sessions') showPageError('sessions', e); }),
     api('/api/v1/system').then((s) => { S.sys = s; }).catch(() => {}),
     api('/api/v1/lanes').then((l) => { S.lanes = l; }).catch(() => {}),
     refreshStorage(),
@@ -1964,6 +2413,14 @@ async function boot() {
   setInterval(() => { if (!document.hidden) refreshSessions().catch(() => {}); }, 15000);
   setInterval(() => { if (!document.hidden) api('/api/v1/system').then((s) => { S.sys = s; if (S.page === 'dashboard' || S.page === 'metrics') renderDashboard(); }).catch(() => {}); }, 12000);
   setInterval(() => { if (!document.hidden) refreshLogs().catch(() => {}); }, 30000);
+  // The console is the one thing that must feel live. Two seconds is a poll,
+  // not a websocket, but it is fast enough to watch pip install line by line.
+  setInterval(() => {
+    if (!document.hidden && S.page === 'logs' && !S.console.paused) loadConsole().catch(() => {});
+  }, 2000);
+  setInterval(() => {
+    if (!document.hidden && S.page === 'bots' && S.botConsole.id && !S.botConsole.paused) refreshBotConsole().catch(() => {});
+  }, 3000);
   setInterval(() => { if (!document.hidden) refreshStorage().catch(() => {}); }, 60000);
   S.booted = true;
 }

@@ -91,7 +91,10 @@ const routes = [
   [/\/api\/v1\/system/, sys],
   [/\/api\/v1\/lanes/, { lanes: [], hosts: [], at: 0, node: 0, channels: {}, live: [] }],
   [/\/api\/v1\/node\/health/, { ok: true, host: 'd056c8599706', cores: 4, load: [0.0, 0.0058, 0.0649], mem_total: 3.3e10, mem_available: 3.2e10, disk_total: 8.7e12, disk_free: 2.7e12, uptime_s: 34000, project_count: 5, projects: { a: {}, b: {} } }],
-  [/\/api\/v1\/logs$/, { logs: [] }],
+  [/\/api\/v1\/logs(\?|$)/, { logs: [{ t: 1, level: 'INFO', msg: 'panel line' }], held: 1 }],
+  [/\/api\/v1\/bots\/kaggle-node\/logs/, { logs: [{ t: 1, level: 'INFO', msg: 'node line' }], source: 'panel', online: false }],
+  [/\/api\/v1\/bots/, { bots: [{ id: 'kaggle-node', name: 'Node', runtime: 'external', status: 'STALE', reachable: false, last_seen: 0 }] }],
+  [/\/api\/v1\/runtime\/sessions\/verify/, { ok: false, verdict: 'node-offline', detail: 'node not connected', ms: 1, summary: ab }],
   [/\/api\/v1\/settings/, { settings: { ntfy_topic: '', announcement: '', kaggle_ref: 'o/a', kaggle_ref_b: 'o/b' } }],
   [/\/api\/v1\/2fa/, { enabled: false }],
   [/\/api\/v1\/auth\/devices/, { devices: [] }],
@@ -131,6 +134,7 @@ async function run(pageFile, scriptFile, search, actions) {
     atob: (s) => Buffer.from(s, 'base64').toString('binary'),
     unescape, escape, confirm: () => true, prompt: () => '', alert() {},
     FileReader: function () { return {}; },
+    navigator: {},
   };
   ctx.globalThis = ctx;
   ctx.window = Object.assign(ctx.window, { document, fetch: fetchStub, history: ctx.history, EventSource: ctx.EventSource });
@@ -179,7 +183,13 @@ async function run(pageFile, scriptFile, search, actions) {
     "go('automation')", "go('logs')", "go('api')", "go('settings')",
     "go('bots')", "go('ai')", "go('proxies')", "go('deployments')",
     "go('terminal')", "go('audit')", "go('dashboard')",
+    "go('logs')", "setConsoleSource('panel')", "clearConsoleView()",
+    "toggleConsolePause()", "toggleConsolePause()", "copyConsole()",
+    "go('bots')", "botLogs('kaggle-node')",
+    "go('sessions')", "verifySessionSwitch()",
   ]) && ok;
-  ok = await run('project.html', 'project.js', '?id=p1') && ok;
+  ok = await run('project.html', 'project.js', '?id=p1', [
+    "clearLogs()", "toggleLogPause()", "toggleLogPause()", "applyFilter()",
+  ]) && ok;
   process.exit(ok ? 0 : 1);
 })();

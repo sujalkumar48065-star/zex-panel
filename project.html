@@ -24,8 +24,9 @@
  <section class="tabpane active" id="pane-console">
   <div class="card console-card"><div class="console-top"><div class="console-title"><div class="metric-icon">▣</div><div><h3>Runtime Console</h3><p>Live output area · standard output and error stream</p></div></div><div class="console-controls" id="consoleControls"></div></div>
    <div class="terminal" id="terminal" role="log" aria-live="polite"></div>
-   <div class="terminalbar"><span class="prompt">›_</span><input id="commandInput" placeholder="Filter console output…" autocomplete="off"><button class="btn primary xs" onclick="sendCommand()">Filter</button></div>
-   <div class="terminal-foot"><span id="terminalState">Process is running</span><span>Console output · live from the node</span></div>
+   <div class="terminalbar"><span class="prompt">$</span><input id="commandInput" placeholder="Run in the project folder · pip install -r requirements.txt" autocomplete="off" spellcheck="false"><button class="btn primary xs" onclick="runNodeCommand()">Run</button></div>
+   <div class="terminalbar" style="padding-top:0;border-top:0;background:#1b2c21"><span class="prompt">⌕</span><input id="filterInput" placeholder="Filter console output…" autocomplete="off" oninput="applyFilter()"><button class="btn xs" onclick="applyFilter()">Filter</button><button class="btn xs" onclick="clearFilter()">Clear filter</button></div>
+   <div class="terminal-foot"><span id="terminalState">Process is running</span><span id="terminalMeta">Console output · live from the node</span></div>
   </div>
   <div class="metrics-grid" id="projectMetrics"></div>
   <div class="below-grid"><div class="card cardpad"><div class="section-title"><h3>Resource usage</h3><span class="hint">Project allocation</span></div><div id="resourceBars"></div></div><div class="card cardpad"><div class="section-title"><h3>Runtime health</h3><span class="status running" id="healthBadge">HEALTHY</span></div><div id="healthRows"></div></div></div>

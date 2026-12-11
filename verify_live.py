@@ -205,6 +205,36 @@ page_blob = html.decode("utf-8", "replace")
 for page in ("bots", "ai", "proxies", "deployments", "terminal", "audit"):
     check("Verdant has the %s page" % page, ('id="page-%s"' % page) in page_blob)
 
+# ---------------------------------------------------------------- console + switch truth
+code, sess, _, _ = jget("/api/v1/runtime/sessions")
+check("session ledger exposes node reconciliation",
+      code == 200 and all(k in (sess or {}) for k in ("node_ref", "active_ref", "node_match")),
+      sorted((sess or {}).keys())[:8])
+
+code, ver, _, _ = jget("/api/v1/runtime/sessions/verify", "POST", {})
+check("switch verifier answers with a real verdict",
+      code == 200 and (ver or {}).get("verdict") in (
+          "confirmed", "mismatch", "node-silent", "node-offline", "no-active-ref"),
+      (ver or {}).get("verdict"))
+check("switch verifier never invents a confirmed switch",
+      code != 200 or (ver or {}).get("verdict") != "confirmed" or (ver or {}).get("match") is True,
+      (ver or {}).get("detail"))
+
+code, logs, _, _ = jget("/api/v1/logs?n=5")
+check("panel log ring paginates honestly",
+      code == 200 and isinstance((logs or {}).get("logs"), list) and "held" in (logs or {}),
+      code)
+
+code, bots, _, _ = jget("/api/v1/bots")
+rows = (bots or {}).get("bots") or []
+check("bot rows carry reachability, not a static RUNNING",
+      code == 200 and rows and all("reachable" in b for b in rows),
+      [(b.get("id"), b.get("status")) for b in rows][:4])
+
+for cid in ("console", "console-source", "console-pause", "console-follow",
+            "console-filter", "bot-console", "session-verify"):
+    check("Verdant has the %s control" % cid, ('id="%s"' % cid) in page_blob)
+
 # ---------------------------------------------------------------- no secrets in the bundle
 code, js, _ = req("/verdant.js")
 blob = js.decode("utf-8", "replace")

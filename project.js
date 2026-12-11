@@ -12,6 +12,16 @@ const P = {
   project: null,
   folder: '',
   logs: [],
+  logRaw: [],
+  logSkip: 0,
+  logFollow: true,
+  logPaused: false,
+  logBusy: false,
+  logOnline: true,
+  logSource: 'runtime.log',
+  logNote: '',
+  cmdLines: [],
+  nodeRoot: '',
   filter: '',
   envKeys: [],
   envDraft: [],
@@ -102,7 +112,21 @@ async function api(path, opts) {
   const options = Object.assign({ credentials: 'same-origin' }, opts || {});
   options.headers = Object.assign({ 'Content-Type': 'application/json' },
     (opts && opts.headers) || {});
-  const res = await fetch(path, options);
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (ctrl && !options.signal) options.signal = ctrl.signal;
+  const limit = (opts && opts.timeout) || 25000;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), limit) : null;
+  let res;
+  try {
+    res = await fetch(path, options);
+  } catch (e) {
+    if (e && (e.name === 'AbortError' || e.code === 20)) {
+      throw new Error('no answer in ' + Math.round(limit / 1000) + 's — the node did not respond');
+    }
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
   let data = null;
   try { data = await res.json(); } catch (e) { data = null; }
   if (res.status === 401) {
@@ -208,7 +232,13 @@ async function refreshProject(initial) {
   if (initial) {
     P.folder = '';
     P.filter = '';
+    P.logSkip = 0;
+    P.cmdLines = [];
+    P.logPaused = false;
+    P.logFollow = true;
     if ($('commandInput')) $('commandInput').value = '';
+    if ($('filterInput')) $('filterInput').value = '';
+    loadNodeRoot().catch(() => {});
   }
   renderDetail();
   await Promise.all([
@@ -242,29 +272,6 @@ function renderDetail() {
 
 /* ---------------------------------------------------------------- console */
 
-async function renderConsole() {
-  const p = P.project;
-  if (!p) return;
-  const running = ['RUNNING', 'SERVING'].includes(String(p.status).toUpperCase());
-  $('consoleControls').innerHTML =
-    (running
-      ? '<button class="btn danger xs" onclick="stopProject()">■ Stop</button>' +
-        '<button class="btn xs" onclick="restartProject()">↻ Restart</button>'
-      : '<button class="btn primary xs" onclick="startProject()">▶ Start</button>') +
-    '<button class="btn xs" onclick="killProject()">✕ Kill</button>' +
-    '<button class="btn xs" onclick="clearLogs()">⌫ Clear view</button>';
-  try {
-    const data = await api('/api/v1/projects/' + encodeURIComponent(P.currentId) +
-      '/logs/tail?n=400');
-    P.logs = (data.logs || []).map(normalizeLog);
-  } catch (e) {
-    P.logs = ['[panel] could not read the runtime log: ' + e.message];
-  }
-  drawConsole();
-  const term = $('terminal');
-  if (term) term.scrollTop = term.scrollHeight;
-}
-
 function normalizeLog(row) {
   if (row == null) return '';
   if (typeof row === 'string') return row;
@@ -275,41 +282,230 @@ function normalizeLog(row) {
   return String(row.line || row.text || JSON.stringify(row));
 }
 
+async function renderConsole() {
+  return loadConsole(false);
+}
+
+async function loadConsole(force) {
+  const p = P.project;
+  if (!p) return;
+  if (P.logPaused && !force) return;
+  if (P.logBusy) return;
+  P.logBusy = true;
+  try {
+    const id = encodeURIComponent(P.currentId);
+    const tail = await api('/api/v1/projects/' + id + '/logs/tail?n=2000');
+    let raw = (tail.logs || []).map(normalizeLog).filter((x) => x !== '');
+    let source = tail.source || 'runtime.log';
+    let online = tail.online !== false;
+    let note = tail.note || '';
+    if (!raw.length) {
+      const ring = await api('/api/v1/projects/' + id + '/logs').catch(() => null);
+      if (ring && (ring.logs || []).length) {
+        raw = ring.logs.map(normalizeLog).filter((x) => x !== '');
+        source = ring.source || 'node ring';
+        online = ring.online !== false;
+        note = note || ring.note || 'runtime.log is empty; showing the in-memory ring.';
+      } else if (ring) {
+        online = ring.online !== false;
+        note = note || ring.note || '';
+      }
+    }
+    P.logRaw = raw;
+    P.logOnline = online;
+    P.logSource = source;
+    P.logNote = note;
+    // A cleared view shows only lines that arrived after the clear. If the log
+    // rotated (shorter than the clear marker) start again from the top.
+    if (P.logSkip > raw.length) P.logSkip = 0;
+    const visible = P.logSkip ? raw.slice(P.logSkip) : raw;
+    P.logs = visible.slice(-6000);
+    P.logErr = '';
+  } catch (e) {
+    P.logErr = e.message;
+    P.logOnline = false;
+  } finally {
+    P.logBusy = false;
+  }
+  drawConsole();
+}
+
 function drawConsole() {
   const term = $('terminal');
   if (!term) return;
-  const f = P.filter.toLowerCase();
-  const rows = f ? P.logs.filter((l) => l.toLowerCase().includes(f)) : P.logs;
-  const running = P.project && ['RUNNING', 'SERVING'].includes(String(P.project.status).toUpperCase());
-  if (!rows.length) {
-    term.innerHTML = P.logs.length
-      ? '<span class="mutedline">No lines match the current filter.</span>'
-      : (running
-        ? '<span class="mutedline">[panel] Process is running but has not written a line yet.</span>'
-        : '<span class="warn">[panel] This project is not running.</span>\n' +
-          '<span class="mutedline">Press Start to launch it. Logs appear here as soon as the process writes.</span>');
-  } else {
-    term.textContent = rows.slice(-500).join('\n');
+  const p = P.project || {};
+  const running = ['RUNNING', 'SERVING'].includes(String(p.status).toUpperCase());
+  const controls = $('consoleControls');
+  if (controls) {
+    controls.innerHTML =
+      (running
+        ? '<button class="btn danger xs" onclick="stopProject()">■ Stop</button>' +
+          '<button class="btn xs" onclick="restartProject()">↻ Restart</button>'
+        : '<button class="btn primary xs" onclick="startProject()">▶ Start</button>') +
+      '<button class="btn xs" onclick="killProject()">✕ Kill</button>' +
+      '<button class="btn xs" onclick="toggleLogPause()">' + (P.logPaused ? '▶ Resume' : '⏸ Pause') + '</button>' +
+      '<button class="btn xs" onclick="toggleLogFollow()">' + (P.logFollow ? '⇩ Following' : '⇩ Follow') + '</button>' +
+      '<button class="btn xs" onclick="copyLogs()">⧉ Copy</button>' +
+      '<button class="btn xs" onclick="clearLogs()">⌫ Clear view</button>' +
+      '<button class="btn xs" onclick="downloadLogs()">↓ .log</button>';
   }
+  const filter = String(P.filter || '').toLowerCase();
+  let rows = P.logs || [];
+  if (filter) rows = rows.filter((l) => String(l).toLowerCase().indexOf(filter) >= 0);
+  const cmdRows = filter
+    ? (P.cmdLines || []).filter((l) => String(l).toLowerCase().indexOf(filter) >= 0)
+    : (P.cmdLines || []);
+  const atBottom = term.scrollTop + term.clientHeight >= term.scrollHeight - 24;
+  let text = '';
+  if (P.logSkip && rows.length) text += '— view cleared · showing new output only —\n';
+  if (rows.length) {
+    text += rows.join('\n');
+  } else if (P.logErr) {
+    text += '[panel] ' + P.logErr;
+  } else if (P.logSkip) {
+    text += 'View cleared · waiting for new output…';
+  } else if (running) {
+    text += '[panel] Process is running but has not written a line yet.';
+  } else {
+    text += '[panel] This project is not running.\nPress Start to launch it. Logs appear here as soon as the process writes.';
+  }
+  if (cmdRows.length) {
+    if (text) text += '\n\n';
+    text += '── node commands (not in runtime.log) ──\n' + cmdRows.join('\n');
+  }
+  term.textContent = text;
+  if (P.logFollow || atBottom || P.logSkip) term.scrollTop = term.scrollHeight;
   const stateEl = $('terminalState');
   if (stateEl) {
-    stateEl.textContent = running ? 'Process is running · live log from the node'
-      : 'Process is not running · start to launch it';
+    stateEl.textContent = (running ? 'Process is running' : 'Process is not running') +
+      ' · ' + (P.logPaused ? 'paused' : 'live every 2 s') +
+      (P.logOnline ? '' : ' · node offline');
+  }
+  const meta = $('terminalMeta');
+  if (meta) {
+    meta.textContent = P.logSource + ' · ' + (P.logRaw || []).length + ' lines held' +
+      ' · ' + (P.logOnline ? 'node answering' : 'last known output') +
+      (P.logNote ? ' · ' + P.logNote : '');
   }
 }
 
-function sendCommand() {
-  const input = $('commandInput');
-  if (!input) return;
-  P.filter = input.value.trim();
+function applyFilter() {
+  const input = $('filterInput');
+  P.filter = input ? input.value.trim() : '';
   drawConsole();
-  toast('Console filter applied', P.filter ? 'Showing lines that contain “' + P.filter + '”.' : 'Showing every line.', 'success');
+}
+
+function clearFilter() {
+  if ($('filterInput')) $('filterInput').value = '';
+  P.filter = '';
+  drawConsole();
+}
+
+function sendCommand() { applyFilter(); }
+
+function toggleLogPause() {
+  P.logPaused = !P.logPaused;
+  drawConsole();
+  if (!P.logPaused) loadConsole(true).catch(() => {});
+  toast(P.logPaused ? 'Console paused' : 'Console resumed',
+    P.logPaused ? 'The process keeps writing; the view is frozen.' : 'Following live output again.',
+    'success');
+}
+
+function toggleLogFollow() {
+  P.logFollow = !P.logFollow;
+  drawConsole();
+  toast(P.logFollow ? 'Following the newest line' : 'Auto-scroll off',
+    P.logFollow ? 'The console scrolls as new lines arrive.' : 'Scroll freely; press Follow to resume.',
+    'success');
+}
+
+function copyLogs() {
+  const text = ((P.logs || []).join('\n') + ((P.cmdLines || []).length
+    ? '\n\n── node commands ──\n' + P.cmdLines.join('\n') : ''));
+  if (!text.trim()) { toast('Nothing to copy yet', 'The console is empty.', 'warning'); return; }
+  const done = () => toast('Copied console output', (P.logs || []).length + ' log lines.', 'success');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopyProject(text, done));
+  } else {
+    fallbackCopyProject(text, done);
+  }
+}
+
+function fallbackCopyProject(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); } catch (e) {
+    toast('Copy failed', 'Select the console text manually.', 'error');
+  }
+  ta.remove();
 }
 
 function clearLogs() {
+  P.logSkip = (P.logRaw || []).length;
   P.logs = [];
+  P.cmdLines = [];
+  P.logErr = '';
   drawConsole();
-  toast('Console view cleared', 'This only clears the browser view. The runtime log file on the node is unchanged.', 'warning');
+  toast('Console view cleared', 'Only the browser view. runtime.log on the node is untouched.', 'warning');
+}
+
+function downloadLogs() {
+  const text = (P.logRaw || []).join('\n') +
+    ((P.cmdLines || []).length ? '\n\n── node commands ──\n' + P.cmdLines.join('\n') : '');
+  if (!text.trim()) { toast('Nothing to download yet', 'The console is empty.', 'warning'); return; }
+  const blob = new Blob([text], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (P.currentId || 'project') + '-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.log';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('Log file downloaded', a.download, 'success');
+}
+
+function shq(value) {
+  return "'" + String(value || '').replace(/'/g, "'\\''") + "'";
+}
+
+async function loadNodeRoot() {
+  try {
+    const h = await api('/api/v1/node/health');
+    if (h && h.root) P.nodeRoot = String(h.root);
+  } catch (e) {}
+  if (!P.nodeRoot) P.nodeRoot = '/root/nexora-projects';
+}
+
+async function runNodeCommand() {
+  const input = $('commandInput');
+  const cmd = input ? input.value.trim() : '';
+  if (!P.currentId) { toast('Open a project first', 'The command needs a project folder.', 'warning'); return; }
+  if (!cmd) { toast('Type a command first', 'For example: pip install -r requirements.txt', 'warning'); return; }
+  if (!P.nodeRoot) await loadNodeRoot();
+  const full = 'cd ' + shq(P.nodeRoot.replace(/\/+$/, '') + '/' + P.currentId) + ' && ' + cmd;
+  P.cmdLines.push('$ ' + cmd);
+  P.logFollow = true;
+  drawConsole();
+  if (input) input.value = '';
+  toast('Running on the node', cmd, 'success');
+  try {
+    const r = await api('/api/v1/term', {
+      method: 'POST',
+      body: JSON.stringify({ cmd: full, session: 'project:' + P.currentId, timeout: 300 }),
+      timeout: 330000,
+    });
+    const out = String(r.out || '(no output)');
+    P.cmdLines.push(out);
+    P.cmdLines.push('· exit ' + r.code + ' · ' + r.ms + ' ms · cwd ' + r.cwd);
+    if (P.cmdLines.length > 3000) P.cmdLines.splice(0, P.cmdLines.length - 3000);
+    drawConsole();
+    toast('Command finished', 'exit ' + r.code + ' · ' + r.ms + ' ms', r.code === 0 ? 'success' : 'warning');
+    loadConsole(true).catch(() => {});
+  } catch (e) {
+    P.cmdLines.push('[panel] ' + e.message);
+    drawConsole();
+    toast('Command failed', e.message, 'error');
+  }
 }
 
 /* ---------------------------------------------------------------- actions */
@@ -859,8 +1055,8 @@ function startTimers() {
   if (!detail || !detail.classList.contains('active')) return;
   P.logTimer = setInterval(() => {
     if (document.hidden || !P.currentId) return;
-    if (P.tab === 'console') renderConsole().catch(() => {});
-  }, 5000);
+    if (P.tab === 'console') loadConsole(false).catch(() => {});
+  }, 2000);
   P.statTimer = setInterval(() => {
     if (document.hidden || !P.currentId) return;
     refreshProject().catch(() => {});
@@ -883,7 +1079,13 @@ function bind() {
   const input = $('commandInput');
   if (input) {
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); sendCommand(); }
+      if (e.key === 'Enter') { e.preventDefault(); runNodeCommand(); }
+    });
+  }
+  const term = $('terminal');
+  if (term) {
+    term.addEventListener('scroll', () => {
+      P.logFollow = term.scrollTop + term.clientHeight >= term.scrollHeight - 24;
     });
   }
 }
