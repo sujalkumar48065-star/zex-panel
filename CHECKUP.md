@@ -1,7 +1,7 @@
 # Live checkup — 2026-12-14
 
 Panel: https://zex-cloud-panel.onrender.com
-Code: `sujalkumar48065-star/zex-panel` @ `fdbf6f9` (live)
+Code: `sujalkumar48065-star/zex-panel` @ `c138d72` (live)
 Service: `srv-dc3i1q2jnfac73aq3to0` (owner chatgpt48064@gmail.com)
 Node: Kaggle `hostinghbi83838/runway-node`, agent on `c45de0b41906`
 
@@ -31,9 +31,13 @@ Node: Kaggle `hostinghbi83838/runway-node`, agent on `c45de0b41906`
   re-queues non-GET/HEAD writes when a poll times out (a write may have run).
   Probe lines log transitions only, so a five-hour outage is one line and a
   recovery, not a line every two minutes.
+- `c138d72` — a dead node made the bots and managed-project lists warn on
+  every poll; a distinct failure now logs once and the recovery logs once.
+  The watchdog printed "queued too long 1000000000s" after a panel restart
+  when the truth was "no check-in since boot"; it now prints that instead.
 
 ## Automated checkup
-`python3 verify_live.py` against the live panel @ `fdbf6f9` → **62 / 62 PASS**
+`python3 verify_live.py` against the live panel @ `c138d72` → **62 / 62 PASS**
 (the node-only walk, health and process checks are auto-skipped while the
 Kaggle node is away; they passed 74 / 74 in the previous round @ `1711a8e`
 with the node online)
@@ -86,9 +90,13 @@ The panel itself never sends Telegram replies — every duplicate came from a
 second bot process, which is what these three guards remove.
 
 ## Kaggle node
-Node went away after its 12-hour session and the last `kaggle` push is
-`QUEUED`, so the live walk of projects and the new `instances`/`sweep`
-actions are not testable right now. The updated `agent.py` (single-instance
+Node went away at 18:08 and the notebook is `QUEUED` at Kaggle itself:
+`kaggle kernels status hostinghbi83838/runway-node` answers
+`KernelWorkerStatus.QUEUED`, so this is Kaggle's scheduler holding the run,
+not a panel or agent fault. The watchdog pushed v55 at 19:09 once the queued
+run was three hours old; re-pushing sooner would cancel it and lose the queue
+position, so the panel waits. The live walk of projects and the new
+`instances`/`sweep` actions are not testable until the run starts. The updated `agent.py` (single-instance
 sweep, line's own clock) is committed to the state repo and will be picked up
 by the next notebook session when the runner clones it. The panel already
 stamps log clocks itself, so the current node agent needs no restart.
