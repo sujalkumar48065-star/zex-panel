@@ -360,6 +360,25 @@ def log(msg: str, level: str = "INFO") -> None:
             pass
 
 
+# A dead node makes every list path fail on every poll. That is one fact,
+# not a line every second; log the failure once per distinct message and the
+# recovery once, so the ring stays readable while the node is away.
+_FAULT_LOCK = threading.Lock()
+_FAULT: dict = {}
+
+
+def _fault(label: str, msg: str = "") -> None:
+    with _FAULT_LOCK:
+        st = _FAULT.setdefault(label, {"msg": "", "at": 0})
+        if msg:
+            if st["msg"] != msg or time.time() - st["at"] > 3600:
+                st.update({"msg": msg, "at": int(time.time())})
+                log(f"{label} failed: {msg}", "WARN")
+        elif st["msg"]:
+            st.update({"msg": "", "at": int(time.time())})
+            log(f"{label} recovered", "INFO")
+
+
 # ---------------------------------------------------------------- http
 
 def http_json(url: str, method: str = "GET", body=None, headers=None,
@@ -1065,7 +1084,9 @@ def bot_rows() -> list[dict]:
         try:
             rows.extend(PROJECTS.list() or [])
         except Exception as e:
-            log(f"bots: list failed: {e}", "WARN")
+            _fault("bots: list", str(e))
+        else:
+            _fault("bots: list")
     seen = {r.get("id") for r in rows}
     with STORE_LOCK:
         for rec in STORE.get("projects", []):
@@ -2366,10 +2387,12 @@ def managed_rows() -> list:
     if not PROJECTS:
         return []
     try:
-        return PROJECTS.list() or []
+        rows = PROJECTS.list() or []
     except Exception as e:
-        log(f"managed list failed: {e}", "WARN")
+        _fault("managed list", str(e))
         return []
+    _fault("managed list")
+    return rows
 
 
 def project_list() -> list:
@@ -9850,7 +9873,9 @@ def watchdog_loop():
                     pass
             any_lane = bool(live_lane)
             answered = int(NODE.get("answered_at") or 0)
-            stale_s = time.time() - answered if answered else 10 ** 9
+            stale_s = time.time() - answered if answered else float("inf")
+            stale_txt = ("no check-in since boot" if not answered
+                         else "%ds" % int(stale_s))
             # One notebook, one push. The settle window survives a panel
             # restart because it is written to the store — a deploy used to
             # reset it to zero and the next tick pushed immediately.
@@ -9887,7 +9912,7 @@ def watchdog_loop():
                 due = (dead and stale_s > 240) or zombie or stuck_queue
                 if due:
                     why = "queued too long" if stuck_queue else "node quiet"
-                    log(f"watchdog: {why} {int(stale_s)}s, state {state} — "
+                    log(f"watchdog: {why}, {stale_txt}, state {state} — "
                         f"pushing {ref}{' (forced)' if zombie else ''}", "WARN")
                     code, res = kaggle_push(ref, force=zombie)
                     if code != 200 or not (res or {}).get("versionNumber"):
