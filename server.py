@@ -4154,6 +4154,13 @@ def node_poll_call(rest: str, method: str, body, timeout: int, node_id: str = ""
             return code, data
         lane_note_fail(nid, "poll timeout %ss" % share)
         log("poll lane %s timed out after %ss — failing over" % (nid, share), "WARN")
+        if str(method).upper() not in ("GET", "HEAD"):
+            # A write the lane pulled may have run even though the answer did
+            # not come back in time. Re-queueing it on the next lane is how a
+            # start, a kill or a bot command executes twice. Report the
+            # uncertainty instead and let the caller decide.
+            return 504, {"error": "no answer to a write; not retried to avoid "
+                                  "running it twice", "tried": tried}
     return 504, {"error": "no lane answered on the poll channel",
                  "tried": tried}
 
@@ -4234,6 +4241,16 @@ def node_forward(rest: str, method: str = "GET", body=None, timeout: int = 180,
         return 503, {"error": "node not connected"}
     if not NODE_TOKEN:
         return 503, {"error": "NODE_TOKEN not set"}
+    # A tunnel URL is minted per boot and dies with the session. Dialling a
+    # trycloudflare hostname that the node stopped renewing hours ago turns
+    # every project call into a five-second DNS wait, and the UI reads that as
+    # a frozen panel. The check-in timestamp already answers this.
+    if not node_fresh(1200):
+        at = int(NODE.get("answered_at") or NODE.get("last_seen") or 0)
+        return 503, {"error": "node offline",
+                     "last_seen": at or None,
+                     "age_s": (int(time.time()) - at) if at else None,
+                     "note": "waiting for the node to check in"}
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + rest, data=data, method=method)
     req.add_header("X-Node-Token", NODE_TOKEN)
@@ -4296,7 +4313,8 @@ UNZIP_LINES = [
 UNZIP_SCRIPT = "\n".join(UNZIP_LINES) + "\n"
 
 
-_RESUME = {"url": "", "at": 0}
+_RESUME = {"url": "", "at": 0, "running": False}
+_RESUME_LOCK = threading.Lock()
 
 
 def resume_hosted(url: str) -> None:
@@ -4308,6 +4326,28 @@ def resume_hosted(url: str) -> None:
     projects the user left in the running state are resumed; a project that
     was stopped, or whose last build failed, stays down.
     """
+    # Two ingests for one boot used to run two resume loops at once. Both saw
+    # STOPPED and both called start(); the node-side lock now prevents a
+    # double spawn, and this prevents the wasted build/deps work on top.
+    with _RESUME_LOCK:
+        if _RESUME.get("running"):
+            log("resume: already running — skipping duplicate pass", "INFO")
+            return
+        if _RESUME.get("url") == url and time.time() - float(_RESUME.get("at") or 0) < 300:
+            log("resume: already handled this session — skipping", "INFO")
+            return
+        _RESUME["running"] = True
+    try:
+        _resume_hosted_locked(url)
+        with _RESUME_LOCK:
+            _RESUME["url"] = url
+            _RESUME["at"] = time.time()
+    finally:
+        with _RESUME_LOCK:
+            _RESUME["running"] = False
+
+
+def _resume_hosted_locked(url: str) -> None:
     if not PROJECTS:
         return
     for _ in range(40):
@@ -6765,11 +6805,17 @@ def probe_once() -> None:
         ok = bool(code) if name == "edge" else (200 <= code < 400)
         ms = int((time.time() - t0) * 1000)
         with UPTIME_LOCK:
+            prev = dict(UPTIME.get(name) or {})
             UPTIME[name] = {"ok": ok, "ms": ms, "at": int(time.time()), "code": code}
             h = UPTIME_HIST.setdefault(name, deque(maxlen=180))
             h.append((int(time.time()), ms, ok))
-        if not ok:
+        # A component that has been down for five hours is one fact, not a
+        # line every two minutes. Log transitions only, and say when it
+        # recovers, so the ring stays readable during a real outage.
+        if not ok and (not prev or prev.get("ok") is not False):
             log("probe %s failed: %s" % (name, code or "no answer"), "WARN")
+        elif ok and prev and prev.get("ok") is False:
+            log("probe %s recovered: %s" % (name, code), "INFO")
     beat = probe_lane_once()
     # A silent fleet is worth one line, and only when it changes state. The
     # old behaviour logged every two minutes forever, which is how a real

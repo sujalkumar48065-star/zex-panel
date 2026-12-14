@@ -633,6 +633,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"project": shape(MGR.stop(pid))})
                 if action == "restart":
                     return self._json(200, {"project": shape(MGR.restart(pid))})
+                if action == "instances":
+                    rows = MGR.project_pids(pid)
+                    return self._json(200, {"id": pid, "count": len(rows),
+                                            "instances": rows})
+                if action == "sweep":
+                    rows = MGR.kill_duplicates(pid)
+                    return self._json(200, {"id": pid, "killed": rows})
                 if action == "kill":
                     return self._json(200, MGR.kill(pid))
                 if action == "reset-budget":

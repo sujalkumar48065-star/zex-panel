@@ -284,6 +284,7 @@ class Manager:
         self.exits = {}               # id -> {"code", "at"}
         self.crashes = {}             # id -> [unix times of recent starts]
         self.health_misses = {}       # id -> consecutive failed health probes
+        self._start_locks = {}        # id -> threading.Lock, one start at a time
         self._readers = {}
         self._blobs = {}              # id -> {"files": {rel: b64}, "dirs": [...]}
         self._normalize()
@@ -863,7 +864,83 @@ class Manager:
             self.plog(pid, f"build failed (code {proc.returncode})", "ERROR")
         return {"ok": ok, "code": proc.returncode, "tail": tail}
 
+    def _pid_lock(self, pid: str) -> threading.Lock:
+        """One start at a time per project.
+
+        Resume-on-new-session, the watchdog and a person pressing Start can
+        all call start() in the same second. The old body checked "is a
+        process live?" and then spawned without holding anything, so both
+        callers passed the check: two bots, one token, two answers per
+        command. The lock makes the check and the spawn one decision.
+        """
+        with self.lock:
+            lock = self._start_locks.get(pid)
+            if lock is None:
+                lock = self._start_locks[pid] = threading.Lock()
+            return lock
+
+    def project_pids(self, pid: str) -> list:
+        """Every live OS pid whose working directory is this project.
+
+        The supervisor only knows the children it spawned. A process adopted
+        from a dead agent, a second agent on the same host, or a child that
+        outlived a kill is invisible there and keeps polling the same bot
+        token. /proc is the only source that sees all of them.
+        """
+        root = os.path.realpath(self.dir(pid))
+        rows = []
+        try:
+            names = os.listdir("/proc")
+        except OSError:
+            return rows
+        me = os.getpid()
+        for name in names:
+            if not name.isdigit():
+                continue
+            n = int(name)
+            if n == me:
+                continue
+            try:
+                cwd = os.path.realpath("/proc/%d/cwd" % n)
+            except OSError:
+                continue
+            if cwd != root and not cwd.startswith(root + os.sep):
+                continue
+            try:
+                with open("/proc/%d/cmdline" % n, "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            except OSError:
+                cmd = ""
+            rows.append({"pid": n, "cmd": cmd[:300]})
+        return rows
+
+    def kill_duplicates(self, pid: str, keep: int = 0) -> list:
+        """Kill project processes that are not the one we mean to keep.
+
+        Called before a start and after a stop. Two pollers on one token is
+        exactly the failure that makes a single command look answered many
+        times, and a stop that only clears the process table leaves the
+        poller running.
+        """
+        victims = [r for r in self.project_pids(pid) if r["pid"] != int(keep or 0)]
+        if not victims:
+            return []
+        for row in victims:
+            with suppress(OSError):
+                os.kill(int(row["pid"]), signal.SIGTERM)
+        time.sleep(0.4)
+        for row in victims:
+            with suppress(OSError):
+                os.kill(int(row["pid"]), signal.SIGKILL)
+        self.plog(pid, "duplicate sweep · stopped %d process(es)" % len(victims),
+                  "WARN")
+        return victims
+
     def start(self, pid: str) -> dict:
+        with self._pid_lock(pid):
+            return self._start_locked(pid)
+
+    def _start_locked(self, pid: str) -> dict:
         rec = self._find(pid)
         if not rec:
             raise ValueError("unknown project")
@@ -880,6 +957,11 @@ class Manager:
             self._save()
             return self.get(pid)
         os.makedirs(self.dir(pid), exist_ok=True)
+        # Nothing we track is alive at this point. Any process still sitting
+        # in the project directory is an orphan from a killed agent, a second
+        # supervisor or a stop that missed it; letting it run beside the new
+        # one gives one bot two pollers.
+        self.kill_duplicates(pid)
 
         # Build first. A failed build is a failed deploy, not a process that
         # starts and then dies with an import error three seconds later.
@@ -1005,14 +1087,18 @@ class Manager:
             rec["desired_state"] = "stopped"
             self._save()
         proc = self.procs.get(pid)
-        if not proc:
-            self._save_pids()
-            return self.get(pid) or {}
-        # Kill the process group, not the wrapper: the app's children would
-        # otherwise survive and keep polling against the same token.
-        self.kill_group(pid)
-        self.procs.pop(pid, None)
-        self.plog(pid, "stopped by request")
+        if proc:
+            # Kill the process group, not the wrapper: the app's children
+            # would otherwise survive and keep polling against the same token.
+            self.kill_group(pid)
+            self.procs.pop(pid, None)
+        # A stop must stop. With no tracked process the old body returned
+        # "stopped" while an orphan kept running and answering, which is worse
+        # than an error: the panel showed a stopped project that was still
+        # live on Telegram, and the next Start added a second poller.
+        left = self.kill_duplicates(pid)
+        self.plog(pid, "stopped by request" +
+                  (" · swept %d orphan(s)" % len(left) if left else ""))
         self._save_pids()
         return self.get(pid)
 
