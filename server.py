@@ -9484,12 +9484,19 @@ class Handler(BaseHTTPRequestHandler):
     def _sse(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
+        # Render and Cloudflare sit between the browser and this process.
+        # Without these two headers the edge holds the body until the socket
+        # closes, so EventSource stayed "connecting" and the log page looked
+        # frozen even though the panel was writing events the whole time.
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         seen = len(LOGS)
         deadline = time.time() + 300
         try:
+            self.wfile.write(b"retry: 5000\n: connected\n\n")
+            self.wfile.flush()
             while time.time() < deadline:
                 time.sleep(2)
                 with LOGS_LOCK:
