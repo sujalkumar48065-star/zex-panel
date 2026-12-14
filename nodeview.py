@@ -45,10 +45,11 @@ def _stamp_rows(rows):
     for row in rows or []:
         if isinstance(row, dict):
             row = dict(row)
-            if row.get("msg") is not None:
-                real = _line_time(row.get("msg"))
-                if real:
-                    row["t"] = real
+            # Use only the clock the line itself carries. The node agent used
+            # to stamp every fetched line with `now`, which made an unchanged
+            # line appear to move on every poll; an unknown clock is shown as
+            # unknown (0) instead of a invented time.
+            row["t"] = _line_time(row.get("msg"))
             out.append(row)
         else:
             out.append(row)
