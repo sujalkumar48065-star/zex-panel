@@ -1,7 +1,7 @@
 # Live checkup — 2026-12-14
 
 Panel: https://zex-cloud-panel.onrender.com
-Code: `sujalkumar48065-star/zex-panel` @ `1711a8e` (live)
+Code: `sujalkumar48065-star/zex-panel` @ `fdbf6f9` (live)
 Service: `srv-dc3i1q2jnfac73aq3to0` (owner chatgpt48064@gmail.com)
 Node: Kaggle `hostinghbi83838/runway-node`, agent on `c45de0b41906`
 
@@ -22,17 +22,35 @@ Node: Kaggle `hostinghbi83838/runway-node`, agent on `c45de0b41906`
   `X-Accel-Buffering: no` and an immediate `: connected` frame, so Render and
   Cloudflare stop buffering the stream. The panel log now arrives live instead
   of only after the socket closes.
+- `fdbf6f9` — one project, one process. `start()` takes a per-project lock
+  around check + build + spawn, and `start()`/`stop()` sweep `/proc` for
+  processes whose cwd is the project and kill what the process table does not
+  know about. The node agent gained `POST /proc {action: instances|sweep}`.
+  The panel runs `resume_hosted` once per boot and once per node URL, answers
+  an offline node in one step instead of dialling a dead tunnel, and no longer
+  re-queues non-GET/HEAD writes when a poll times out (a write may have run).
+  Probe lines log transitions only, so a five-hour outage is one line and a
+  recovery, not a line every two minutes.
 
 ## Automated checkup
-`python3 verify_live.py` against the live panel @ `1711a8e` → **74 / 74 PASS**
+`python3 verify_live.py` against the live panel @ `fdbf6f9` → **62 / 62 PASS**
+(the node-only walk, health and process checks are auto-skipped while the
+Kaggle node is away; they passed 74 / 74 in the previous round @ `1711a8e`
+with the node online)
 
-Covers: health, auth gate, login, cookie flags, pages (`/`, `/project`,
-`/classic`, bundles), state, redaction, session ledger, rotate/stop guards,
-node health, metrics, project record/stats/files/logs, log-clock stability,
-create-stopped, file round-trip, traversal refusal, env masking, start/stop,
-delete, operations pages (bots, AI, proxies, deployments, audit, terminal),
-session switch verifier, panel log ring, bot reachability, console controls
-in the served markup, secret scan of both bundles, and the login rate limit.
+Covers (node-online run): health, auth gate, login, cookie flags, pages
+(`/`, `/project`, `/classic`, bundles), state, redaction, session ledger,
+rotate/stop guards, node health, metrics, project record/stats/files/logs,
+log-clock stability, create-stopped, file round-trip, traversal refusal, env
+masking, start/stop, delete, operations pages (bots, AI, proxies,
+deployments, audit, terminal), session switch verifier, panel log ring, bot
+reachability, console controls in the served markup, secret scan of both
+bundles, and the login rate limit. The offline run above exercised the same
+panel-side checks plus the honest "node offline" answers and the clear
+`400 no routable lane` on create, and skipped only the node round-trips.
+
+`python3 /tmp/opencode/duptest.py` → **PASS** (10 concurrent starts on one
+project produce one process; start sweeps an orphan; stop sweeps an orphan).
 
 `python3 abtest.py` → **PASS** (A/B lifecycle: one push per handover, never
 beside a live session, promotion once, `UNKNOWN` is not death, no push
@@ -53,11 +71,27 @@ loop after the change. Voice playback stays off until the duplicated
 `STRING_SESSION` is replaced — that is a Telegram-side credential issue, not
 a panel fault, and the panel reports it truthfully.
 
+The same one-command-many-replies symptom had three panel-side causes, all
+fixed in `fdbf6f9`:
+- `start()` was not atomic, so resume-on-new-session, the watchdog and a
+  person pressing Start could all pass the liveness check together and spawn
+  two pollers on one bot token. Now one start per project at a time.
+- `stop()` trusted its own process table; an unknown child kept polling after
+  the UI said "stopped". Now stop sweeps the project directory and kills
+  orphans.
+- A poll timeout re-queued the request even when it was a write the node may
+  already have executed. Now only GET/HEAD retry; writes fail instead of
+  running twice.
+The panel itself never sends Telegram replies — every duplicate came from a
+second bot process, which is what these three guards remove.
+
 ## Kaggle node
-The panel stamps log clocks itself, so the current node agent needs no
-restart. The updated `agent.py` (same rule: keep the line's own clock) is in
-the repo and will be picked up by the next notebook session when the runner
-clones it.
+Node went away after its 12-hour session and the last `kaggle` push is
+`QUEUED`, so the live walk of projects and the new `instances`/`sweep`
+actions are not testable right now. The updated `agent.py` (single-instance
+sweep, line's own clock) is committed to the state repo and will be picked up
+by the next notebook session when the runner clones it. The panel already
+stamps log clocks itself, so the current node agent needs no restart.
 
 ## Rollback
 - Old UI: https://zex-cloud-panel.onrender.com/classic (always available)
