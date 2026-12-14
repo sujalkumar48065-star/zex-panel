@@ -1600,7 +1600,7 @@ async function loadConsole(force) {
         source,
         note: note || (r.online === false
           ? 'The node is offline. This is the last known output, not a live stream.'
-          : 'Live from ' + (ep.kind === 'bot' ? 'the bot process' : 'the project runtime.log') + ' · refreshes every 3 seconds while this page is open.'),
+          : 'Live from ' + (ep.kind === 'bot' ? 'the bot process' : 'the project runtime.log') + ' · refreshes every 2 seconds while this page is open.'),
       });
     }
   } catch (err) {
