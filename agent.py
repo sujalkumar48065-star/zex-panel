@@ -4,6 +4,7 @@
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -354,6 +355,20 @@ def health(pid, fresh=True):
                  "checks": checks}
 
 
+_LOG_TS = re.compile(r"^\[(\d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def _line_time(line):
+    """Read the clock the app already wrote into its own log line."""
+    m = _LOG_TS.match(str(line or "").lstrip())
+    if not m:
+        return 0
+    try:
+        return int(time.mktime(time.strptime(m.group(1), "%d-%b-%y %H:%M:%S")))
+    except (ValueError, OverflowError):
+        return 0
+
+
 def runtime_tail(pid, n):
     try:
         path = MGR.path(pid, "logs/runtime.log")
@@ -361,7 +376,7 @@ def runtime_tail(pid, n):
             lines = f.readlines()[-n:]
     except Exception:
         lines = []
-    return {"lines": [{"t": int(time.time()), "level": "OUT",
+    return {"lines": [{"t": _line_time(line), "level": "OUT",
                        "msg": line.rstrip()[:2000]} for line in lines if line.strip()]}
 
 

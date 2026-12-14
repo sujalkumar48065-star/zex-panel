@@ -17,9 +17,42 @@ a panel that lies about what is running is worse than one that says "offline".
 """
 
 import json
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# runtime.log lines already carry their own clock:
+#   [14-Dec-26 03:14:39 - ERROR] - ZaraMusic - ...
+# The node used to stamp every fetched line with "now", so the console showed
+# one identical time for the whole file and looked frozen. Keep the real time.
+_LOG_TS = re.compile(r"^\[(\d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2})")
+
+
+def _line_time(msg) -> int:
+    m = _LOG_TS.match(str(msg or "").lstrip())
+    if not m:
+        return 0
+    try:
+        return int(time.mktime(time.strptime(m.group(1), "%d-%b-%y %H:%M:%S")))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def _stamp_rows(rows):
+    out = []
+    for row in rows or []:
+        if isinstance(row, dict):
+            row = dict(row)
+            if row.get("msg") is not None:
+                real = _line_time(row.get("msg"))
+                if real:
+                    row["t"] = real
+            out.append(row)
+        else:
+            out.append(row)
+    return out
 
 
 class NodeOffline(RuntimeError):
@@ -325,14 +358,15 @@ class RemoteProjects:
                         .get("lines") or [])
             except (ValueError, NodeOffline):
                 rows = []
-        return rows[-n:]
+        return _stamp_rows(rows)[-n:]
 
     def logtail(self, pid: str, n: int = 400) -> list:
         try:
-            return (self._ok(f"/proc/logtail?id={urllib.parse.quote(pid)}&n={int(n)}")
+            rows = (self._ok(f"/proc/logtail?id={urllib.parse.quote(pid)}&n={int(n)}")
                     .get("lines") or [])
         except (ValueError, NodeOffline):
             return []
+        return _stamp_rows(rows)
 
     def ring(self, pid: str):
         return self.logs(pid, 300)

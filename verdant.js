@@ -25,6 +25,7 @@ const S = {
     source: 'panel', raw: [], lines: [], skip: 0,
     paused: false, follow: true, loading: false,
     lastAt: 0, lastErr: '', meta: '',
+    picked: false, seenLen: -1, seenLast: '', lastChange: 0, checkedAt: 0,
   },
   botConsole: { id: '', raw: [], lines: [], paused: false, loading: false, note: '' },
 };
@@ -272,6 +273,8 @@ function go(name, silent) {
   if (name === 'automation') { pageLoad(name, refreshAutomation); }
   if (name === 'logs') {
     clearPageError(name);
+    pickConsoleDefault();
+    renderConsoleSources();
     refreshLogs(true).catch((e) => showPageError(name, e));
     loadConsole(true).catch(() => {});
   }
@@ -1431,7 +1434,8 @@ function consoleText(row) {
 function renderConsoleSources() {
   const sel = $('console-source');
   if (!sel) return;
-  const cur = sel.value || S.console.source || 'panel';
+  // S.console.source is the truth; the select is just its mirror.
+  const cur = S.console.source || sel.value || 'panel';
   const opts = ['<option value="panel">Panel events</option>'];
   (S.projects || []).filter((p) => p.managed).forEach((p) => {
     opts.push('<option value="project:' + esc(p.id) + '">Runtime · ' + esc(p.name || p.id) + '</option>');
@@ -1448,12 +1452,29 @@ function renderConsoleSources() {
   }
 }
 
+function pickConsoleDefault() {
+  // The panel's own ring is not "live app output". On first open prefer a
+  // managed project that is actually running, so the console has something
+  // to tail straight away. The dropdown still offers panel events.
+  if (S.console.picked) return false;
+  if (String(S.console.source || 'panel') !== 'panel') return false;
+  const running = (S.projects || []).find((p) => p.managed && p.runtime !== 'static' &&
+    ['RUNNING', 'SERVING'].includes(String(p.status || '').toUpperCase()));
+  if (!running) return false;
+  S.console.source = 'project:' + running.id;
+  return true;
+}
+
 function setConsoleSource(value) {
   S.console.source = String(value || 'panel');
+  S.console.picked = true;
   S.console.raw = [];
   S.console.lines = [];
   S.console.skip = 0;
   S.console.lastErr = '';
+  S.console.seenLen = -1;
+  S.console.seenLast = '';
+  S.console.lastChange = 0;
   if ($('console')) $('console').textContent = 'Reading ' + consoleLabel() + '…';
   loadConsole(true).catch(() => {});
 }
@@ -1471,6 +1492,11 @@ function consoleLabel() {
 
 function showConsole(raw, meta) {
   raw = (raw || []).map(consoleText).filter((x) => x !== '');
+  const last = raw.length ? raw[raw.length - 1] : '';
+  const changed = raw.length !== S.console.seenLen || last !== S.console.seenLast;
+  S.console.seenLen = raw.length;
+  S.console.seenLast = last;
+  if (changed) S.console.lastChange = Date.now();
   S.console.raw = raw;
   // After "Clear view" the console shows only what arrived afterwards. If the
   // file was rotated (fewer lines than at clear time) start again from the top.
@@ -1478,10 +1504,13 @@ function showConsole(raw, meta) {
   const visible = S.console.skip ? raw.slice(S.console.skip) : raw;
   S.console.lines = visible.slice(-CONSOLE_MAX);
   S.console.lastAt = Date.now();
+  S.console.checkedAt = Date.now();
   S.console.meta = (meta && meta.note) || '';
   if ($('console-meta')) $('console-meta').textContent = 'Reading ' + consoleLabel() + (meta && meta.source ? ' · ' + meta.source : '') + (meta && meta.online === false ? ' · node offline' : '');
   if ($('console-note')) $('console-note').textContent = (meta && meta.note) || 'Clear only clears this view; the runtime.log on the node is unchanged.';
-  setTag($('console-badge'), meta && meta.online === false ? 'offline' : 'live', meta && meta.online === false ? 'amber' : 'green');
+  const online = !(meta && meta.online === false);
+  setTag($('console-badge'), online ? (S.console.paused ? 'paused' : 'live') : 'offline',
+    online ? (S.console.paused ? 'gray' : 'green') : 'amber');
   renderConsole();
 }
 
@@ -1512,8 +1541,10 @@ function renderConsole() {
     box.scrollTop = box.scrollHeight;
   }
   if ($('console-count')) {
-    $('console-count').textContent = lines.length + ' shown · ' + (S.console.raw || []).length + ' in source' +
-      (S.console.lastAt ? ' · ' + clock(Math.floor(S.console.lastAt / 1000)) : '');
+    const lastNew = S.console.lastChange ? clock(Math.floor(S.console.lastChange / 1000)) : '—';
+    const checked = S.console.checkedAt ? clock(Math.floor(S.console.checkedAt / 1000)) : '—';
+    $('console-count').textContent = lines.length + ' shown · ' + (S.console.raw || []).length +
+      ' in source · last new ' + lastNew + ' · checked ' + checked;
   }
   const pause = $('console-pause');
   if (pause) pause.textContent = S.console.paused ? '▶ Resume' : '⏸ Pause';
@@ -1537,19 +1568,22 @@ function consoleEndpoint() {
 async function loadConsole(force) {
   if (S.console.paused && !force) return;
   if (S.console.loading) return;
+  // Boot may open #logs before /state lands. Pick a running project the
+  // moment the project list is known instead of tailing the empty panel ring.
+  if (pickConsoleDefault()) renderConsoleSources();
   const ep = consoleEndpoint();
   S.console.loading = true;
   S.console.lastErr = '';
   try {
     if (ep.kind === 'panel') {
-      const d = await api(ep.url);
+      const d = await api(ep.url, { timeout: 15000 });
       showConsole(d.logs || [], {
         online: true,
         source: 'panel ring · ' + (d.held || (d.logs || []).length) + ' held',
         note: 'Panel events are this service\'s own log ring. For bot stdout and install output, choose a Runtime source above.',
       });
     } else {
-      const r = await api(ep.url);
+      const r = await api(ep.url, { timeout: 15000 });
       let raw = r.logs || [];
       let note = r.note || '';
       let source = r.source || (ep.kind === 'bot' ? 'node' : 'runtime.log');
@@ -1566,7 +1600,7 @@ async function loadConsole(force) {
         source,
         note: note || (r.online === false
           ? 'The node is offline. This is the last known output, not a live stream.'
-          : 'Live from ' + (ep.kind === 'bot' ? 'the bot process' : 'the project runtime.log') + ' · refreshes every 2 seconds while this page is open.'),
+          : 'Live from ' + (ep.kind === 'bot' ? 'the bot process' : 'the project runtime.log') + ' · refreshes every 3 seconds while this page is open.'),
       });
     }
   } catch (err) {
