@@ -147,6 +147,21 @@ if node_live and managed:
     pid = [p["id"] for p in managed if not p.get("stale")][0]
     for suffix in ("", "/stats", "/files", "/logs/tail?n=5"):
         check("project %s%s" % (pid, suffix or " record"), req("/api/v1/projects/%s%s" % (pid, suffix))[0] == 200)
+    # The console used to stamp every fetched line with "now", so a whole
+    # runtime.log showed one identical clock and looked frozen. Read the same
+    # head twice: an unchanged line must keep the clock it was written with.
+    code, tailA, _, _ = jget("/api/v1/projects/%s/logs/tail?n=60" % pid)
+    time.sleep(2)
+    code2, tailB, _, _ = jget("/api/v1/projects/%s/logs/tail?n=60" % pid)
+    A = [r for r in ((tailA or {}).get("logs") or []) if r.get("t")]
+    B = [r for r in ((tailB or {}).get("logs") or []) if r.get("t")]
+    if A and B and A[0].get("msg") == B[0].get("msg"):
+        stable = A[0].get("t") == B[0].get("t")
+        detail = (A[0].get("t"), B[0].get("t"))
+    else:
+        stable = True  # the file rotated between the two reads; nothing to compare
+        detail = "rotated"
+    check("runtime tail keeps each line's real clock", code == 200 and code2 == 200 and stable, detail)
 
 # ---------------------------------------------------------------- disposable project
 code, created, _, _ = jget("/api/v1/projects", "POST", {
@@ -240,6 +255,8 @@ code, js, _ = req("/verdant.js")
 blob = js.decode("utf-8", "replace")
 check("no credential literals in verdant.js",
       not any(t in blob for t in ("ghp_", "rnd_", "1cb9", "hostinghbi83838", "nvapi-")))
+check("console opens on a live project and tails 2000 lines",
+      "pickConsoleDefault" in blob and "/logs/tail?n=2000" in blob)
 code, js2, _ = req("/project.js")
 check("no credential literals in project.js",
       not any(t in js2.decode("utf-8", "replace") for t in ("ghp_", "rnd_", "1cb9", "nvapi-")))
